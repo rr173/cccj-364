@@ -1,0 +1,1388 @@
+"""
+blockvault.store
+================
+
+Local copy-on-write block volume storage engine.
+
+Layout of a store directory::
+
+    meta.sqlite            SQLite metadata (WAL mode); only metadata lives here
+    blocks/xx/<sha256>     immutable block payload files, content addressed
+    tmp/                   staged payloads (renamed into blocks/ on commit)
+    trash/                 payloads detached during GC, unlinked after locking
+    locks/                 flock files: vol-<id>, reader-<id>, block-<hash>
+    gc.lock                single-writer garbage collector lock
+
+Durability model
+----------------
+* Block payloads are written to tmp, fsynced, atomically renamed into blocks/
+  and the directory is fsynced *before* the SQLite metadata transaction that
+  references them is committed.  After a metadata commit (WAL +
+  synchronous=FULL) every referenced payload is crash-safe on disk.
+* A whole (possibly multi-block) write is one SQLite transaction, so it is
+  either fully visible or not visible at all.  A snapshot therefore always
+  observes a complete write transaction, never a half-written one.
+* Staged payloads that never get referenced become garbage and are reclaimed
+  by the next GC / startup reconciliation.
+
+Snapshot / clone model
+----------------------
+* Every write produces a new immutable *root* (version).  A snapshot freezes
+  the current root id in O(1); clones are new writable volumes whose root has
+  the snapshot root as its parent.  No payload is copied.
+* Reads resolve (root_id, lba) by walking the parent chain.  A ``zero`` entry
+  is an explicit tombstone (set by discard or by writing an all-zero block)
+  and masks any data in parent roots.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import hashlib
+import os
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Iterator, Optional
+
+SCHEMA_VERSION = 1
+ZERO_HASH = hashlib.sha256(b"").hexdigest()  # marker for explicit zero/tombstone blocks
+
+NAME_RE = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+MIN_BLOCK_SIZE = 64
+MAX_BLOCK_SIZE = 1 << 20  # 1 MiB
+MAX_VOLUME_BLOCKS = 1 << 28
+
+
+# --------------------------------------------------------------------------- #
+# Errors
+# --------------------------------------------------------------------------- #
+class StoreError(Exception):
+    """Base class for engine errors; ``status`` is the suggested HTTP code."""
+
+    status = 400
+
+
+class NotFound(StoreError):
+    status = 404
+
+
+class Conflict(StoreError):
+    status = 409
+
+
+class BadRequest(StoreError):
+    status = 400
+
+
+# --------------------------------------------------------------------------- #
+# Value objects
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class VolumeInfo:
+    id: str
+    name: str
+    block_size: int
+    size: int
+    state: str
+    head_root_id: Optional[str]
+    created_at: float
+    deleted_at: Optional[float]
+
+
+@dataclass(frozen=True)
+class SnapshotInfo:
+    id: str
+    volume_id: str
+    root_id: str
+    state: str
+    created_at: float
+    deleted_at: Optional[float]
+
+
+@dataclass(frozen=True)
+class GcReport:
+    scanned: int
+    unreachable: int
+    reaped: int
+    busy: int
+    pinned: int
+    stale_readers: int
+    stale_leases: int
+    tmp_reaped: int
+    trash_reaped: int
+
+
+# --------------------------------------------------------------------------- #
+# Small filesystem helpers
+# --------------------------------------------------------------------------- #
+def fsync_dir(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fsync_file(fd: int) -> None:
+    os.fsync(fd)
+
+
+# --------------------------------------------------------------------------- #
+# Store
+# --------------------------------------------------------------------------- #
+class Store:
+    def __init__(self, path: str) -> None:
+        self.path = os.path.abspath(path)
+        os.makedirs(self.path, exist_ok=True)
+        self.blocks_dir = os.path.join(self.path, "blocks")
+        self.tmp_dir = os.path.join(self.path, "tmp")
+        self.trash_dir = os.path.join(self.path, "trash")
+        self.locks_dir = os.path.join(self.path, "locks")
+        for d in (self.blocks_dir, self.tmp_dir, self.trash_dir, self.locks_dir):
+            os.makedirs(d, exist_ok=True)
+        self.db_path = os.path.join(self.path, "meta.sqlite")
+        self.gc_lock_path = os.path.join(self.path, "gc.lock")
+        self.read_barrier_path = os.path.join(self.locks_dir, "read-barrier.lock")
+        self._connect_init()
+        self.reconcile()
+
+    # ------------------------------------------------------------------ #
+    # SQLite
+    # ------------------------------------------------------------------ #
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=30.0,
+            isolation_level=None,  # explicit BEGIN/COMMIT
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _connect_init(self) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executescript(
+                f"""
+                CREATE TABLE IF NOT EXISTS schema_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS volumes (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    block_size INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'active',
+                    head_root_id TEXT,
+                    created_at REAL NOT NULL,
+                    deleted_at REAL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_volumes_name
+                    ON volumes(name) WHERE state = 'active';
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    id TEXT PRIMARY KEY,
+                    volume_id TEXT NOT NULL,
+                    root_id TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'active',
+                    created_at REAL NOT NULL,
+                    deleted_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS roots (
+                    id TEXT PRIMARY KEY,
+                    volume_id TEXT NOT NULL,
+                    parent_id TEXT,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_roots_parent ON roots(parent_id);
+                CREATE TABLE IF NOT EXISTS entries (
+                    root_id TEXT NOT NULL,
+                    lba INTEGER NOT NULL,
+                    state TEXT NOT NULL,           -- 'data' | 'zero'
+                    hash TEXT NOT NULL,            -- sha256 when data, '' when zero
+                    PRIMARY KEY (root_id, lba)
+                );
+                CREATE INDEX IF NOT EXISTS ix_entries_hash ON entries(hash);
+                CREATE TABLE IF NOT EXISTS readers (
+                    id TEXT PRIMARY KEY,
+                    lease_kind TEXT NOT NULL,      -- 'read' | 'write'
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pins (
+                    reader_id TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    PRIMARY KEY (reader_id, hash)
+                );
+                CREATE TABLE IF NOT EXISTS gc_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at REAL NOT NULL,
+                    finished_at REAL,
+                    reaped INTEGER NOT NULL DEFAULT 0,
+                    detail TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            row = conn.execute(
+                "SELECT value FROM schema_meta WHERE key='version'"
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES ('version', ?)",
+                    (str(SCHEMA_VERSION),),
+                )
+            elif int(row["value"]) != SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"incompatible store schema version {row['value']}, "
+                    f"expected {SCHEMA_VERSION}"
+                )
+            # Shared anchor root for empty volumes / empty snapshots.
+            conn.execute(
+                "INSERT OR IGNORE INTO roots(id, volume_id, parent_id, created_at)"
+                " VALUES ('__empty__', '', NULL, 0.0)"
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ #
+    # Paths and flock helpers
+    # ------------------------------------------------------------------ #
+    def block_path(self, block_hash: str) -> str:
+        return os.path.join(self.blocks_dir, block_hash[:2], block_hash)
+
+    def lock_path(self, name: str) -> str:
+        return os.path.join(self.locks_dir, name)
+
+    @contextlib.contextmanager
+    def _flock(self, path: str, exclusive: bool) -> Iterator[int]:
+        """Acquire a process-level advisory lock (works across web workers)."""
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield fd
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def volume_lock(self, volume_id: str) -> Iterator[None]:
+        """Serialise writers / snapshotters of one volume across processes."""
+        with self._flock(self.lock_path(f"vol-{volume_id}.lock"), exclusive=True):
+            yield
+
+    @contextlib.contextmanager
+    def gc_lock(self, blocking: bool = True) -> Iterator[bool]:
+        fd = os.open(self.gc_lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            try:
+                fcntl.flock(fd, flags)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES):
+                    yield False
+                    return
+                raise
+            yield True
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def read_barrier(self) -> Iterator[None]:
+        """
+        Shared lock held for the whole read (resolution + payload open).
+
+        GC takes the matching exclusive lock only around its metadata
+        compaction transaction, so a read that has begun is guaranteed to
+        resolve against metadata whose referenced blocks still exist.  This is
+        a pure flock and therefore never contends with the SQLite writer.
+        Multiple readers proceed concurrently; GC simply waits for them.
+        """
+        with self._flock(self.read_barrier_path, exclusive=False):
+            yield
+
+    # ------------------------------------------------------------------ #
+    # Reader leases (read pins + write staging leases)
+    # ------------------------------------------------------------------ #
+    def register_reader(self, kind: str = "read") -> str:
+        rid = uuid.uuid4().hex
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT INTO readers(id, lease_kind, created_at) VALUES (?, ?, ?)",
+                (rid, kind, time.time()),
+            )
+        finally:
+            conn.close()
+        return rid
+
+    def unregister_reader(self, reader_id: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("DELETE FROM pins WHERE reader_id=?", (reader_id,))
+            conn.execute("DELETE FROM readers WHERE id=?", (reader_id,))
+        finally:
+            conn.close()
+
+    def pin_blocks(self, reader_id: str, hashes: list[str]) -> None:
+        conn = self._connect()
+        try:
+            self._pin_blocks(conn, reader_id, hashes)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _pin_blocks(
+        conn: sqlite3.Connection, reader_id: str, hashes: list[str]
+    ) -> None:
+        conn.executemany(
+            "INSERT OR IGNORE INTO pins(reader_id, hash) VALUES (?, ?)",
+            [(reader_id, h) for h in hashes],
+        )
+
+    def unpin_blocks(self, reader_id: str, hashes: list[str]) -> None:
+        conn = self._connect()
+        try:
+            self._unpin_blocks(conn, reader_id, hashes)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _unpin_blocks(
+        conn: sqlite3.Connection, reader_id: str, hashes: list[str]
+    ) -> None:
+        conn.executemany(
+            "DELETE FROM pins WHERE reader_id=? AND hash=?",
+            [(reader_id, h) for h in hashes],
+        )
+
+    def _lease_alive(self, reader_id: str) -> bool:
+        """
+        A lease is alive exactly while its holder keeps the lease lock file
+        open.  Works even if a pid has been recycled on Unix.
+        """
+        path = self.lock_path(f"reader-{reader_id}.lock")
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES):
+                    return True
+                return False
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def lease(self, kind: str = "read") -> Iterator[str]:
+        """
+        Holds a reader/writer lease.  The associated lock file is kept open
+        for the lifetime of the lease so GC can tell live and dead leases
+        apart even after a process is killed.
+        """
+        reader_id = self.register_reader(kind)
+        lock_fd = os.open(
+            self.lock_path(f"reader-{reader_id}.lock"),
+            os.O_RDWR | os.O_CREAT,
+            0o600,
+        )
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            yield reader_id
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+            self.unregister_reader(reader_id)
+            with contextlib.suppress(OSError):
+                os.unlink(self.lock_path(f"reader-{reader_id}.lock"))
+
+    # ------------------------------------------------------------------ #
+    # Volume / snapshot / clone management
+    # ------------------------------------------------------------------ #
+    def _get_volume_row(self, conn: sqlite3.Connection, vid: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM volumes WHERE id=?", (vid,)).fetchone()
+        if row is None:
+            raise NotFound(f"volume {vid!r} does not exist")
+        if row["state"] != "active":
+            raise NotFound(f"volume {vid!r} has been deleted")
+        return row
+
+    def get_volume(self, vid: str) -> VolumeInfo:
+        conn = self._connect()
+        try:
+            row = self._get_volume_row(conn, vid)
+            return VolumeInfo(
+                id=row["id"],
+                name=row["name"],
+                block_size=row["block_size"],
+                size=row["size"],
+                state=row["state"],
+                head_root_id=row["head_root_id"],
+                created_at=row["created_at"],
+                deleted_at=row["deleted_at"],
+            )
+        finally:
+            conn.close()
+
+    def list_volumes(self, include_deleted: bool = False) -> list[VolumeInfo]:
+        conn = self._connect()
+        try:
+            sql = "SELECT * FROM volumes"
+            if not include_deleted:
+                sql += " WHERE state='active'"
+            sql += " ORDER BY created_at"
+            return [
+                VolumeInfo(
+                    id=r["id"],
+                    name=r["name"],
+                    block_size=r["block_size"],
+                    size=r["size"],
+                    state=r["state"],
+                    head_root_id=r["head_root_id"],
+                    created_at=r["created_at"],
+                    deleted_at=r["deleted_at"],
+                )
+                for r in conn.execute(sql)
+            ]
+        finally:
+            conn.close()
+
+    def create_volume(
+        self,
+        name: str,
+        size: int,
+        block_size: int = 4096,
+        volume_id: Optional[str] = None,
+    ) -> VolumeInfo:
+        if not NAME_RE.match(name or ""):
+            raise BadRequest(
+                "volume name must be 1-128 chars of [A-Za-z0-9_.-], starting alphanumeric"
+            )
+        if not isinstance(size, int) or size <= 0 or size > MAX_VOLUME_BLOCKS * block_size:
+            raise BadRequest("invalid volume size")
+        if block_size < MIN_BLOCK_SIZE or block_size > MAX_BLOCK_SIZE:
+            raise BadRequest(f"block_size must be within [{MIN_BLOCK_SIZE}, {MAX_BLOCK_SIZE}]")
+        if size % block_size != 0:
+            raise BadRequest("size must be a multiple of block_size")
+        vid = volume_id or uuid.uuid4().hex
+        now = time.time()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            exists = conn.execute(
+                "SELECT 1 FROM volumes WHERE name=? AND state='active'", (name,)
+            ).fetchone()
+            if exists:
+                conn.rollback()
+                raise Conflict(f"volume name {name!r} already exists")
+            conn.execute(
+                "INSERT INTO volumes(id, name, block_size, size, state, head_root_id,"
+                " created_at) VALUES (?, ?, ?, ?, 'active', NULL, ?)",
+                (vid, name, block_size, size, now),
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return self.get_volume(vid)
+
+    def delete_volume(self, vid: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._get_volume_row(conn, vid)
+            # Only the volume itself goes away.  Its snapshots remain usable
+            # (they may still be cloned), and any clones keep their parent
+            # chains reachable through their own roots.
+            conn.execute(
+                "UPDATE volumes SET state='deleted', deleted_at=?, head_root_id=NULL"
+                " WHERE id=?",
+                (time.time(), vid),
+            )
+            conn.execute(
+                "INSERT INTO gc_jobs(started_at) VALUES (?)", (time.time(),)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        # In-flight reads keep their lease + open fds and finish normally.
+
+    def create_snapshot(self, vid: str, snapshot_id: Optional[str] = None) -> SnapshotInfo:
+        conn = self._connect()
+        try:
+            # Volume lock makes the snapshot point strictly before or after
+            # any whole write transaction, never in the middle of one.
+            with self.volume_lock(vid):
+                conn.execute("BEGIN IMMEDIATE")
+                row = self._get_volume_row(conn, vid)
+                sid = snapshot_id or uuid.uuid4().hex
+                root_id = row["head_root_id"] or "__empty__"
+                conn.execute(
+                    "INSERT INTO snapshots(id, volume_id, root_id, state, created_at)"
+                    " VALUES (?, ?, ?, 'active', ?)",
+                    (sid, vid, root_id, time.time()),
+                )
+                conn.commit()
+                snap = conn.execute(
+                    "SELECT * FROM snapshots WHERE id=?", (sid,)
+                ).fetchone()
+            return SnapshotInfo(
+                id=snap["id"],
+                volume_id=snap["volume_id"],
+                root_id=snap["root_id"],
+                state=snap["state"],
+                created_at=snap["created_at"],
+                deleted_at=snap["deleted_at"],
+            )
+        finally:
+            conn.close()
+
+    def get_snapshot(self, sid: str) -> SnapshotInfo:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM snapshots WHERE id=?", (sid,)).fetchone()
+            if row is None:
+                raise NotFound(f"snapshot {sid!r} does not exist")
+            if row["state"] != "active":
+                raise NotFound(f"snapshot {sid!r} has been deleted")
+            return SnapshotInfo(
+                id=row["id"],
+                volume_id=row["volume_id"],
+                root_id=row["root_id"],
+                state=row["state"],
+                created_at=row["created_at"],
+                deleted_at=row["deleted_at"],
+            )
+        finally:
+            conn.close()
+
+    def list_snapshots(self, vid: Optional[str] = None) -> list[SnapshotInfo]:
+        conn = self._connect()
+        try:
+            if vid:
+                rows = conn.execute(
+                    "SELECT * FROM snapshots WHERE volume_id=? AND state='active'"
+                    " ORDER BY created_at",
+                    (vid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM snapshots WHERE state='active' ORDER BY created_at"
+                ).fetchall()
+            return [
+                SnapshotInfo(
+                    id=r["id"],
+                    volume_id=r["volume_id"],
+                    root_id=r["root_id"],
+                    state=r["state"],
+                    created_at=r["created_at"],
+                    deleted_at=r["deleted_at"],
+                )
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def delete_snapshot(self, sid: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM snapshots WHERE id=?", (sid,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"snapshot {sid!r} does not exist")
+            if row["state"] != "active":
+                raise NotFound(f"snapshot {sid!r} has been deleted")
+            # Clones keep working: their roots reference the snapshot root via
+            # their own parent chains, which GC keeps reachable.
+            conn.execute(
+                "UPDATE snapshots SET state='deleted', deleted_at=? WHERE id=?",
+                (time.time(), sid),
+            )
+            conn.execute("INSERT INTO gc_jobs(started_at) VALUES (?)", (time.time(),))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def clone_snapshot(
+        self,
+        sid: str,
+        name: str,
+        clone_id: Optional[str] = None,
+    ) -> VolumeInfo:
+        if not NAME_RE.match(name or ""):
+            raise BadRequest("invalid clone volume name")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            snap = conn.execute(
+                "SELECT * FROM snapshots WHERE id=?", (sid,)
+            ).fetchone()
+            if snap is None or snap["state"] != "active":
+                raise NotFound(f"snapshot {sid!r} does not exist or was deleted")
+            parent_vol = conn.execute(
+                "SELECT * FROM volumes WHERE id=?", (snap["volume_id"],)
+            ).fetchone()
+            if parent_vol is None:
+                raise NotFound("parent volume of snapshot no longer exists")
+            if conn.execute(
+                "SELECT 1 FROM volumes WHERE name=? AND state='active'", (name,)
+            ).fetchone():
+                conn.rollback()
+                raise Conflict(f"volume name {name!r} already exists")
+            cid = clone_id or uuid.uuid4().hex
+            now = time.time()
+            # New empty root whose parent is the frozen snapshot root:
+            # clone starts byte-identical to the snapshot, payload not copied.
+            conn.execute(
+                "INSERT INTO roots(id, volume_id, parent_id, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (cid, cid, snap["root_id"], now),
+            )
+            conn.execute(
+                "INSERT INTO volumes(id, name, block_size, size, state, head_root_id,"
+                " created_at) VALUES (?, ?, ?, ?, 'active', ?, ?)",
+                (
+                    cid,
+                    name,
+                    parent_vol["block_size"],
+                    parent_vol["size"],
+                    cid,
+                    now,
+                ),
+            )
+            conn.commit()
+            return self.get_volume(cid)
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ #
+    # Mapping resolution
+    # ------------------------------------------------------------------ #
+    def _resolve_entries(
+        self, conn: sqlite3.Connection, root_id: Optional[str], lbas: list[int]
+    ) -> dict[int, tuple[str, str]]:
+        """
+        Walk each root's parent chain until every requested lba resolves.
+        Returns {lba: (state, hash)}; missing lbas read as implicit zeros.
+        """
+        result: dict[int, tuple[str, str]] = {}
+        remaining = set(lbas)
+        cur = root_id
+        while cur and remaining:
+            marks = ",".join("?" for _ in remaining)
+            rows = conn.execute(
+                f"SELECT lba, state, hash FROM entries WHERE root_id=? AND lba IN ({marks})",
+                (cur, *remaining),
+            ).fetchall()
+            for r in rows:
+                result[r["lba"]] = (r["state"], r["hash"])
+                remaining.discard(r["lba"])
+            if cur is None:
+                break
+            prow = conn.execute(
+                "SELECT parent_id FROM roots WHERE id=?", (cur,)
+            ).fetchone()
+            cur = prow["parent_id"] if prow is not None else None
+        for lba in lbas:
+            result.setdefault(lba, ("zero", ""))
+        return result
+
+    # ------------------------------------------------------------------ #
+    # Reads
+    # ------------------------------------------------------------------ #
+    def _check_range(self, vol: VolumeInfo, offset: int, length: int) -> None:
+        if offset < 0 or length < 0:
+            raise BadRequest("offset and length must be non-negative")
+        if offset > vol.size or offset + length > vol.size:
+            raise BadRequest(
+                f"range [{offset}, {offset + length}) exceeds volume size {vol.size}"
+            )
+
+    def read(self, vid: str, offset: int, length: int) -> bytes:
+        if length == 0:
+            self.get_volume(vid)  # existence/deleted check
+            return b""
+        vol = self.get_volume(vid)
+        self._check_range(vol, offset, length)
+        bs = vol.block_size
+        first = offset // bs
+        last = (offset + length - 1) // bs
+        lbas = list(range(first, last + 1))
+
+        # Read protocol, protected by a process-wide shared flock barrier:
+        #   1. resolve the mapping inside a read-only transaction on one
+        #      consistent WAL snapshot, so a concurrent GC can never expose a
+        #      half-compacted parent chain;
+        #   2. open every payload under its per-block shared flock.
+        # GC cannot run its compaction while any reader holds the shared
+        # barrier, so a read that has started always finishes against data
+        # that still exists (the requirement that in-flight reads complete
+        # even when the object is concurrently deleted).  This is flock-only
+        # and never blocks the SQLite writer.
+        for attempt in range(3):
+            with self.read_barrier():
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN")
+                    resolved = self._resolve_entries(
+                        conn, vol.head_root_id, lbas
+                    )
+                    needed = sorted(
+                        {h for (state, h) in resolved.values() if state == "data"}
+                    )
+                    conn.commit()
+                finally:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    conn.close()
+
+                if not needed:
+                    return self._assemble(
+                        {}, offset, length, bs, first, last, resolved
+                    )
+                try:
+                    blocks: dict[str, bytes] = {}
+                    for h in set(needed):
+                        blocks[h] = self._read_block_pinned(h)
+                except FileNotFoundError:
+                    if attempt < 2:
+                        continue
+                    raise Conflict("block vanished during read; retry")
+                return self._assemble(
+                    blocks, offset, length, bs, first, last, resolved
+                )
+        raise Conflict("read failed after retry")
+
+    def _read_block_pinned(self, block_hash: str) -> bytes:
+        path = self.block_path(block_hash)
+        lock_fd = os.open(
+            self.lock_path(f"block-{block_hash}.lock"),
+            os.O_RDWR | os.O_CREAT,
+            0o600,
+        )
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_SH)
+            with open(path, "rb") as f:
+                data = f.read()
+            if hashlib.sha256(data).hexdigest() != block_hash:
+                raise Conflict(f"checksum mismatch for block {block_hash}")
+            return data
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    @staticmethod
+    def _assemble(
+        blocks: dict[str, bytes],
+        offset: int,
+        length: int,
+        bs: int,
+        first: int,
+        last: int,
+        resolved: dict[int, tuple[str, str]],
+    ) -> bytes:
+        out = bytearray(length)
+        for lba in range(first, last + 1):
+            state, h = resolved[lba]
+            block_start = lba * bs
+            s = max(offset, block_start) - block_start
+            e = min(offset + length, block_start + bs) - block_start
+            if state == "data":
+                data = blocks[h]
+                out[
+                    block_start + s - offset: block_start + e - offset
+                ] = data[s:e]
+            # zero state / implicit zero: leave the zero bytes
+        return bytes(out)
+
+    # ------------------------------------------------------------------ #
+    # Writes (atomic, possibly multi-block)
+    # ------------------------------------------------------------------ #
+    def write(self, vid: str, offset: int, data: bytes) -> int:
+        vol = self.get_volume(vid)
+        length = len(data)
+        self._check_range(vol, offset, length)
+        if length == 0:
+            return 0
+        bs = vol.block_size
+        first = offset // bs
+        last = (offset + length - 1) // bs
+        lbas = list(range(first, last + 1))
+
+        with self.lease("write") as rid, self.volume_lock(vid):
+            conn = self._connect()
+            staged_hashes: list[str] = []
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = self._get_volume_row(conn, vid)
+                head = row["head_root_id"]
+                old = self._resolve_entries(conn, head, lbas)
+                # Read old payloads needed for partial-block overwrites.
+                old_payload: dict[int, bytes] = {}
+                needed = sorted({h for (s, h) in old.values() if s == "data"})
+                if needed:
+                    self._pin_blocks(conn, rid, needed)
+                    for h in needed:
+                        payload = self._read_block_pinned(h)
+                        for lba, (s, hh) in old.items():
+                            if s == "data" and hh == h:
+                                old_payload[lba] = payload
+                    self._unpin_blocks(conn, rid, needed)
+
+                # Build new block contents.
+                new_entries: list[tuple[int, str, str]] = []
+                for lba in lbas:
+                    block_start = lba * bs
+                    buf = bytearray(old_payload.get(lba, b"\x00" * bs))
+                    s = max(offset, block_start) - block_start
+                    e = min(offset + length, block_start + bs) - block_start
+                    src_s = block_start + s - offset
+                    buf[s:e] = data[src_s: src_s + (e - s)]
+                    payload = bytes(buf)
+                    if not any(payload):
+                        new_entries.append((lba, "zero", ""))
+                        continue
+                    h = hashlib.sha256(payload).hexdigest()
+                    target = self.block_path(h)
+                    if not os.path.exists(target):
+                        # Pin first: GC must not reap a staged file before the
+                        # metadata transaction below commits.
+                        self._pin_blocks(conn, rid, [h])
+                        staged_hashes.append(h)
+                        tmp_path = os.path.join(
+                            self.tmp_dir,
+                            f"{rid}-{lba}-{h}-{uuid.uuid4().hex}",
+                        )
+                        fd = os.open(
+                            tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                        )
+                        try:
+                            os.write(fd, payload)
+                            fsync_file(fd)
+                        finally:
+                            os.close(fd)
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        os.rename(tmp_path, target)
+                        fsync_dir(os.path.dirname(target))
+                    new_entries.append((lba, "data", h))
+
+                # Single metadata transaction: new root version + entries +
+                # head flip.  Commit makes the whole write visible atomically.
+                new_root = uuid.uuid4().hex
+                conn.execute(
+                    "INSERT INTO roots(id, volume_id, parent_id, created_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (new_root, vid, head, time.time()),
+                )
+                conn.executemany(
+                    "INSERT INTO entries(root_id, lba, state, hash) VALUES (?, ?, ?, ?)",
+                    [(new_root, lba, state, h) for lba, state, h in new_entries],
+                )
+                conn.execute(
+                    "UPDATE volumes SET head_root_id=? WHERE id=?", (new_root, vid)
+                )
+                # Drop staging pins inside the same transaction so the write
+                # never needs a second writer connection (no lock contention).
+                if staged_hashes:
+                    self._unpin_blocks(conn, rid, staged_hashes)
+                conn.commit()
+                return length
+            except Exception:
+                conn.rollback()
+                # Rollback also removes the pin rows. Staged payload files
+                # stay on disk as unreferenced garbage, reaped by GC or by
+                # startup reconciliation (the write lease is dead on crash).
+                raise
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------ #
+    # Discard (whole-block zeroing that masks parent data)
+    # ------------------------------------------------------------------ #
+    def discard(self, vid: str, offset: int, length: int) -> int:
+        vol = self.get_volume(vid)
+        self._check_range(vol, offset, length)
+        bs = vol.block_size
+        if offset % bs != 0 or length % bs != 0:
+            raise BadRequest("discard offset and length must be block-aligned")
+        if length == 0:
+            return 0
+        first = offset // bs
+        last = (offset + length - 1) // bs
+        lbas = list(range(first, last + 1))
+
+        with self.volume_lock(vid):
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = self._get_volume_row(conn, vid)
+                head = row["head_root_id"]
+                new_root = uuid.uuid4().hex
+                conn.execute(
+                    "INSERT INTO roots(id, volume_id, parent_id, created_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (new_root, vid, head, time.time()),
+                )
+                # Explicit zero tombstones: parent chain lookup stops here,
+                # so parent data can never reappear.
+                conn.executemany(
+                    "INSERT INTO entries(root_id, lba, state, hash) VALUES (?, ?, 'zero', '')",
+                    [(new_root, lba) for lba in lbas],
+                )
+                conn.execute(
+                    "UPDATE volumes SET head_root_id=? WHERE id=?", (new_root, vid)
+                )
+                conn.commit()
+                return length
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------ #
+    # Garbage collection
+    # ------------------------------------------------------------------ #
+    def _prune_dead_leases(self, conn: sqlite3.Connection) -> tuple[int, int]:
+        dead_reads = 0
+        dead_writes = 0
+        rows = conn.execute("SELECT id, lease_kind FROM readers").fetchall()
+        for r in rows:
+            if not self._lease_alive(r["id"]):
+                conn.execute("DELETE FROM pins WHERE reader_id=?", (r["id"],))
+                conn.execute("DELETE FROM readers WHERE id=?", (r["id"],))
+                with contextlib.suppress(OSError):
+                    os.unlink(self.lock_path(f"reader-{r['id']}.lock"))
+                if r["lease_kind"] == "write":
+                    dead_writes += 1
+                else:
+                    dead_reads += 1
+        return dead_reads, dead_writes
+
+    def _reachable_closure(
+        self, conn: sqlite3.Connection
+    ) -> tuple[set[str], set[str], set[str]]:
+        """
+        Return (reachable root ids, reachable data-block hashes, pin hashes).
+
+        Two kinds of frontier:
+          * snapshot roots are frozen point-in-time anchors: their whole
+            parent chain is retained, because a clone may be created from them
+            at any moment;
+          * live volume heads only need *themselves*: older versions along the
+            chain that are not pinned by a snapshot boundary are private
+            history and may be compacted away.  Traversal stops descending as
+            soon as a snapshot-anchored subtree is entered (it is covered by
+            the snapshot frontier anyway).
+        """
+        snap_roots = {
+            r["root_id"] for r in conn.execute(
+                "SELECT root_id FROM snapshots WHERE state='active'"
+            )
+        }
+        # Every root that is itself a snapshot root (clones' parents) is an
+        # explicit anchor: its full parent subtree must be retained.
+        anchors = set(snap_roots)
+        head_roots = [
+            r["head_root_id"]
+            for r in conn.execute(
+                "SELECT head_root_id FROM volumes"
+                " WHERE state='active' AND head_root_id IS NOT NULL"
+            )
+        ]
+        reachable_roots: set[str] = {"__empty__"}
+
+        # Phase 1: anchors retain their complete parent subtree.
+        stack = list(anchors)
+        while stack:
+            cur = stack.pop()
+            if cur in reachable_roots:
+                continue
+            reachable_roots.add(cur)
+            parent = conn.execute(
+                "SELECT parent_id FROM roots WHERE id=?", (cur,)
+            ).fetchone()
+            if parent and parent["parent_id"]:
+                stack.append(parent["parent_id"])
+
+        # Phase 2: a live volume retains exactly its current head root.
+        # Ancestors not pinned by an anchor are private history.  Before they
+        # are deleted, _compact_roots materialises into the head every entry
+        # the head still needs from that chain, so reads stay byte-identical.
+        for head in head_roots:
+            reachable_roots.add(head)
+        hashes: set[str] = set()
+        if reachable_roots:
+            marks = ",".join("?" for _ in reachable_roots)
+            for r in conn.execute(
+                f"SELECT DISTINCT hash FROM entries WHERE state='data' AND root_id IN ({marks})",
+                tuple(reachable_roots),
+            ):
+                hashes.add(r["hash"])
+        pins = {
+            r["hash"]
+            for r in conn.execute("SELECT DISTINCT hash FROM pins WHERE hash != ''")
+        }
+        return reachable_roots, hashes, pins
+
+    def _scan_block_files(self) -> set[str]:
+        found: set[str] = set()
+        for shard in sorted(os.listdir(self.blocks_dir)):
+            d = os.path.join(self.blocks_dir, shard)
+            if not os.path.isdir(d) or len(shard) != 2:
+                continue
+            for name in os.listdir(d):
+                if len(name) == 64:
+                    found.add(name)
+        return found
+
+    def _reap_block(self, block_hash: str) -> str:
+        """'reaped', 'busy' (live reader), 'referenced' or 'missing'."""
+        lock_fd = os.open(
+            self.lock_path(f"block-{block_hash}.lock"),
+            os.O_RDWR | os.O_CREAT,
+            0o600,
+        )
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EACCES):
+                    return "busy"
+                raise
+            # Under the exclusive lock no reader can be opening this file.
+            # Re-check live metadata: a concurrent writer may have referenced
+            # this content-addressed block after the GC snapshot was taken.
+            conn = self._connect()
+            try:
+                referenced = conn.execute(
+                    "SELECT 1 FROM entries WHERE hash=? LIMIT 1",
+                    (block_hash,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if referenced:
+                return "referenced"
+            src = self.block_path(block_hash)
+            try:
+                trash_path = os.path.join(self.trash_dir, f"{block_hash}-{uuid.uuid4().hex}")
+                os.rename(src, trash_path)
+                fsync_dir(os.path.dirname(src))
+                fsync_dir(self.trash_dir)
+            except FileNotFoundError:
+                return "missing"
+            try:
+                os.unlink(trash_path)
+                fsync_dir(self.trash_dir)
+            except FileNotFoundError:
+                pass
+            with contextlib.suppress(OSError):
+                os.unlink(self.lock_path(f"block-{block_hash}.lock"))
+            return "reaped"
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    def gc(self) -> GcReport:
+        """Run garbage collection, serialising across processes via gc.lock."""
+        with self.gc_lock(blocking=True):
+            return self._gc_locked()
+
+    def _gc_locked(self) -> GcReport:
+        """GC body.  Caller MUST already hold gc_lock (a single flock fd);
+        this method never re-acquires it, avoiding a same-process flock
+        self-deadlock across different file descriptors."""
+        # Exclusive read barrier: wait for every in-flight read to finish
+        # its resolution+open before mutating the root DAG, and keep new
+        # readers out for this short metadata transaction.  File reaping
+        # below still uses per-block locks, so reads resume immediately.
+        with self._flock(self.read_barrier_path, exclusive=True):
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                stale_reads, stale_writes = self._prune_dead_leases(conn)
+                reachable_roots, reachable_hashes, pin_hashes = (
+                    self._reachable_closure(conn)
+                )
+                reachable_roots.add("__empty__")
+
+                all_roots = {r["id"] for r in conn.execute("SELECT id FROM roots")}
+                dead_roots = all_roots - reachable_roots
+                compacted = self._compact_roots(
+                    conn, dead_roots, reachable_roots
+                )
+
+                # Recompute reachability after compaction: folded entries
+                # now live on retained roots, so any hash only carried by
+                # removed roots drops out of the reachable set.
+                reachable_roots2, reachable_hashes, pin_hashes = (
+                    self._reachable_closure(conn)
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        on_disk = self._scan_block_files()
+        unreachable = on_disk - reachable_hashes
+        reaped = busy = 0
+        for h in sorted(unreachable):
+            outcome = self._reap_block(h)
+            if outcome == "reaped":
+                reaped += 1
+            elif outcome in ("busy", "referenced"):
+                busy += 1
+
+        tmp_reaped = self._reap_tmp()
+        trash_reaped = self._empty_trash()
+
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT INTO gc_jobs(started_at, finished_at, reaped, detail)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    time.time(),
+                    time.time(),
+                    reaped,
+                    f"unreachable={len(unreachable)} pinned={len(pin_hashes)} "
+                    f"roots_removed={len(dead_roots)} compacted={compacted} "
+                    f"tmp={tmp_reaped} trash={trash_reaped}",
+                ),
+            )
+        finally:
+            conn.close()
+
+        return GcReport(
+            scanned=len(on_disk),
+            unreachable=len(unreachable),
+            reaped=reaped,
+            busy=busy,
+            pinned=len(pin_hashes),
+            stale_readers=stale_reads,
+            stale_leases=stale_writes,
+            tmp_reaped=tmp_reaped,
+            trash_reaped=trash_reaped,
+        )
+
+    def _compact_roots(
+        self,
+        conn: sqlite3.Connection,
+        dead_roots: set[str],
+        reachable_roots: set[str],
+    ) -> int:
+        """
+        Remove unreachable roots while preserving every retained root's read
+        semantics.
+
+        For each retained root R, walk its parent chain across consecutive
+        dead roots, collecting the *effective* entries those dead ancestors
+        provided (an ancestor contributes only lbas that R and every nearer
+        ancestor leave undefined).  Materialise those entries directly on R,
+        then repoint R at the nearest surviving ancestor.  Afterwards every
+        dead root can be deleted; resolution of (R, lba) is byte-identical.
+        """
+        if not dead_roots:
+            return 0
+        compacted = 0
+        # Retained roots that have (or may have) a dead parent.
+        candidates = conn.execute(
+            "SELECT id, parent_id FROM roots WHERE parent_id IS NOT NULL"
+        ).fetchall()
+        for cand in candidates:
+            child = cand["id"]
+            if child in dead_roots:
+                continue
+            # Walk the dead-ancestor chain nearest-first.
+            cur = cand["parent_id"]
+            defined = {
+                r["lba"]
+                for r in conn.execute(
+                    "SELECT lba FROM entries WHERE root_id=?", (child,)
+                )
+            }
+            new_parent = None
+            while cur is not None:
+                if cur not in dead_roots:
+                    new_parent = cur  # nearest surviving ancestor
+                    break
+                for r in conn.execute(
+                    "SELECT lba, state, hash FROM entries WHERE root_id=?",
+                    (cur,),
+                ):
+                    if r["lba"] not in defined:
+                        conn.execute(
+                            "INSERT INTO entries(root_id, lba, state, hash)"
+                            " VALUES (?, ?, ?, ?)",
+                            (child, r["lba"], r["state"], r["hash"]),
+                        )
+                        defined.add(r["lba"])
+                prow = conn.execute(
+                    "SELECT parent_id FROM roots WHERE id=?", (cur,)
+                ).fetchone()
+                cur = prow["parent_id"] if prow else None
+            # A chain that runs out of ancestors terminates at the shared
+            # empty anchor, never at a dangling NULL pointer.
+            if new_parent is None:
+                new_parent = "__empty__"
+            if cand["parent_id"] != new_parent:
+                conn.execute(
+                    "UPDATE roots SET parent_id=? WHERE id=?",
+                    (new_parent, child),
+                )
+                compacted += 1
+
+        for d in dead_roots:
+            conn.execute("DELETE FROM entries WHERE root_id=?", (d,))
+            conn.execute("DELETE FROM roots WHERE id=?", (d,))
+        return compacted
+
+    def _reap_tmp(self, max_age: float = 3600.0) -> int:
+        """Remove staged files. Young files of live writers are lease-pinned
+        via the pins table; anything older than max_age is from a dead writer
+        regardless of age bookkeeping."""
+        now = time.time()
+        count = 0
+        conn = self._connect()
+        try:
+            live_writers = {
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM readers WHERE lease_kind='write'"
+                )
+            }
+            pin_hashes = {r["hash"] for r in conn.execute("SELECT DISTINCT hash FROM pins")}
+        finally:
+            conn.close()
+        for name in os.listdir(self.tmp_dir):
+            path = os.path.join(self.tmp_dir, name)
+            try:
+                age = now - os.stat(path).st_mtime
+                parts = name.split("-")
+                owner = parts[0] if parts else ""
+                h = parts[2] if len(parts) >= 3 else ""
+                protected = owner in live_writers and (h in pin_hashes or age < max_age)
+                if protected:
+                    continue
+                os.unlink(path)
+                count += 1
+            except FileNotFoundError:
+                continue
+        if count:
+            fsync_dir(self.tmp_dir)
+        return count
+
+    def _empty_trash(self) -> int:
+        count = 0
+        for name in os.listdir(self.trash_dir):
+            try:
+                os.unlink(os.path.join(self.trash_dir, name))
+                count += 1
+            except FileNotFoundError:
+                continue
+        if count:
+            fsync_dir(self.trash_dir)
+        return count
+
+    # ------------------------------------------------------------------ #
+    # Startup reconciliation (crash recovery)
+    # ------------------------------------------------------------------ #
+    def reconcile(self) -> None:
+        """
+        Re-establish invariants after an unclean shutdown:
+        * dead leases lose their pins (their lock files are not held);
+        * tmp/ files with no live writer are garbage;
+        * trash/ files are leftovers of interrupted reaps and are removed;
+        * block files referenced by metadata but missing would be a bug —
+          verify() reports them; unreferenced block files wait for GC.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._prune_dead_leases(conn)
+            conn.commit()
+        finally:
+            conn.close()
+        self._reap_tmp(max_age=0.0)
+        self._empty_trash()
+        fsync_dir(self.tmp_dir)
+        fsync_dir(self.trash_dir)
+
+    # ------------------------------------------------------------------ #
+    # Introspection / verification
+    # ------------------------------------------------------------------ #
+    def stats(self) -> dict:
+        conn = self._connect()
+        try:
+            vol = conn.execute(
+                "SELECT COUNT(*) c FROM volumes WHERE state='active'"
+            ).fetchone()["c"]
+            snap = conn.execute(
+                "SELECT COUNT(*) c FROM snapshots WHERE state='active'"
+            ).fetchone()["c"]
+            roots = conn.execute("SELECT COUNT(*) c FROM roots").fetchone()["c"]
+            entries = conn.execute("SELECT COUNT(*) c FROM entries").fetchone()["c"]
+            readers = conn.execute("SELECT COUNT(*) c FROM readers").fetchone()["c"]
+            block_files = len(self._scan_block_files())
+            tmp_files = len(os.listdir(self.tmp_dir))
+            trash_files = len(os.listdir(self.trash_dir))
+            return {
+                "active_volumes": vol,
+                "active_snapshots": snap,
+                "roots": roots,
+                "entries": entries,
+                "live_readers": readers,
+                "block_files": block_files,
+                "tmp_files": tmp_files,
+                "trash_files": trash_files,
+            }
+        finally:
+            conn.close()
+
+    def verify(self) -> dict:
+        """Check every reachable entry's payload exists and matches its hash."""
+        conn = self._connect()
+        try:
+            reachable_roots, hashes, _ = self._reachable_closure(conn)
+        finally:
+            conn.close()
+        missing: list[str] = []
+        corrupt: list[str] = []
+        for h in sorted(hashes):
+            path = self.block_path(h)
+            if not os.path.exists(path):
+                missing.append(h)
+                continue
+            with open(path, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != h:
+                    corrupt.append(h)
+        return {
+            "ok": not missing and not corrupt,
+            "reachable_blocks": len(hashes),
+            "missing": missing,
+            "corrupt": corrupt,
+        }

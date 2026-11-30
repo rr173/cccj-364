@@ -1,0 +1,115 @@
+# blockvault — 本地 CoW 块卷服务
+
+一个用 Python 实现的本地块卷（block volume）服务：FastAPI 提供 HTTP 接口，SQLite
+只存元数据，真实块数据放在普通文件中，**不依赖任何现成的虚拟磁盘或快照工具**。
+
+卷由固定大小的逻辑块组成，支持按字节偏移读写；一次写入可跨多个块，并且
+**全成或全败**。未写区域读零，越界访问被拒绝。支持任意时刻创建只读快照、从快照
+O(1) 创建独立可写克隆、按整块 discard 遮蔽父层，以及真正释放磁盘空间的垃圾回收。
+
+## 为什么能做到这些（核心设计）
+
+* **内容寻址块存储**：每个块以 `sha256(块内容)` 命名，存于 `blocks/xx/<hash>`。
+  相同内容只存一份，天然去重；块文件一旦写入即不可变。全零块不落盘。
+* **版本即 root**：每次写产生一个新的不可变 root（版本），通过 `parent_id` 连成
+  链；读操作沿链解析每个逻辑块（lba），最近的条目生效。
+* **快照 = 冻结当前 root id**，O(1) 完成。**克隆 = 新建一个 parent 指向快照 root
+  的空 root**，不复制任何载荷；克隆起始内容与快照逐字节相同。
+* **零即墓碑**：discard（或写全零块）写入 `state='zero'` 的显式条目，读解析到
+  此即停止，因此父层数据不会重新出现。
+* **原子跨块写**：一次写的所有新 root 条目 + head 翻转在**单个 SQLite 事务**里
+  提交。快照因此只能落在某次完整写事务之前或之后，绝不会看到半次写。
+* **崩溃安全**：块文件先写 `tmp/` → fsync → 原子 rename 进 `blocks/` → fsync
+  目录，**然后**才提交引用它的元数据事务（WAL + `synchronous=FULL`）。已确认的写
+  不会丢；未确认的写只能整次出现或整次不出现。
+* **真正的 GC**：基于可达性闭包分析（活卷 head + 活快照 root 的父链子图），对
+  无锚点的私有历史 root 做 **DAG 压缩**——把仍被存活 root 需要的条目物化进存活
+  root、重指 parent，再删除死 root 与无引用块文件。删除父卷/父快照**不要求**先
+  删克隆。
+* **多进程共享同一目录**：SQLite WAL 多连接 + 每卷 `flock` 串行化写者/快照，
+  GC 用全局 `flock` 保证同一时刻只有一个回收者。读在只读事务的一致快照上解析，
+  GC 回收每个块前在排他 `flock` 内复查元数据可达性，与并发读互不破坏。
+
+详见 [`docs/STORAGE_FORMAT.md`](docs/STORAGE_FORMAT.md)。
+
+## 目录结构
+
+```
+blockvault/
+├── pyproject.toml
+├── README.md
+├── docs/
+│   ├── API.md              # HTTP 接口说明
+│   └── STORAGE_FORMAT.md   # 磁盘布局与崩溃/GC 语义
+├── src/blockvault/
+│   ├── __init__.py
+│   ├── store.py            # 存储引擎（CoW、快照、克隆、discard、GC、恢复）
+│   ├── api.py              # FastAPI 应用 + 后台 GC 调度
+│   └── cli.py              # 进程入口
+└── tests/
+    ├── conftest.py
+    ├── test_engine.py      # 引擎功能：跨块写、快照、克隆、discard、GC
+    ├── test_compaction.py  # root DAG 压缩、共享/独立 GC、运行时大卷
+    ├── test_api.py         # HTTP 接口（ASGI 进程内客户端）
+    └── test_multiprocess.py# 多进程共享目录 + SIGKILL 强杀恢复
+```
+
+## 安装与运行
+
+```bash
+# 依赖（已在 Python 3.11 上验证）
+python -m pip install fastapi 'uvicorn[standard]' pydantic pytest httpx
+
+# 启动服务（多个 web 进程可指向同一个 --store 目录）
+PYTHONPATH=src python -m blockvault.cli --store ./data --host 127.0.0.1 --port 8080
+```
+
+也可用 uvicorn 多 worker 共享目录：
+
+```bash
+PYTHONPATH=src uvicorn --workers 4 --host 127.0.0.1 --port 8080 \
+    --factory 'blockvault.api:create_app'
+```
+
+> 注意：`--factory` 需要把 `create_app(store_path)` 包装成无参工厂，例如设置环境
+> 变量 `BLOCKVAULT_STORE` 后用一层薄封装；直接用 CLI 多开进程是最简单的方式。
+
+## 快速体验
+
+```bash
+# 建卷：4KiB 块、共 16 块（64KiB）
+curl -s -XPOST localhost:8080/api/v1/volumes \
+  -H 'content-type: application/json' \
+  -d '{"name":"vol1","size":65536,"block_size":4096}'
+
+# 跨块写（原始字节体，偏移走 query 参数）
+printf 'hello world, this write spans blocks' |
+  curl -s -XPUT 'localhost:8080/api/v1/volumes/<id>/blocks?offset=4000' \
+       --data-binary @-
+
+# 按偏移读
+curl -s 'localhost:8080/api/v1/volumes/<id>/blocks?offset=4000&length=34'
+
+# 快照 -> 克隆 -> discard
+SID=$(curl -s -XPOST localhost:8080/api/v1/volumes/<id>/snapshots | jq -r .id)
+curl -s -XPOST localhost:8080/api/v1/snapshots/$SID/clone \
+  -H 'content-type: application/json' -d '{"name":"clone1"}'
+curl -s -XPOST localhost:8080/api/v1/volumes/<clone>/discard \
+  -H 'content-type: application/json' -d '{"offset":0,"length":4096}'
+
+# 主动回收 / 完整性校验 / 统计
+curl -s -XPOST localhost:8080/api/v1/gc
+curl -s localhost:8080/api/v1/verify
+curl -s localhost:8080/api/v1/stats
+```
+
+## 运行测试
+
+```bash
+PYTHONPATH=src python -m pytest -q
+```
+
+测试载荷全部是**运行时生成的小字节数组**（确定性 pattern），不提交任何整盘镜像。
+多进程测试会真实拉起 uvicorn 子进程并在写入/GC 过程中发送 `SIGKILL`，再重启
+校验：已确认写不丢、未确认写整体出现或不出现、克隆不会悬挂到缺失块、暂存垃圾在
+重启后继续回收。

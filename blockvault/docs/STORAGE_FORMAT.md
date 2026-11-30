@@ -1,0 +1,147 @@
+# 存储格式与一致性语义
+
+## 1. 目录布局
+
+```
+<store>/
+├── meta.sqlite          # 仅元数据（WAL 模式：meta.sqlite-wal / -shm）
+├── blocks/
+│   └── xx/
+│       └── <64 位 sha256 hex>     # 不可变块载荷，按哈希前两字节分桶
+├── tmp/
+│   └── <rid>-<lba>-<hash>-<uuid> # 写事务的暂存文件，rename 后进入 blocks/
+├── trash/
+│   └── <hash>-<uuid>             # GC 摘除、待 unlink 的块
+├── locks/
+│   ├── vol-<vid>.lock            # 每卷写/快照排他锁
+│   ├── reader-<rid>.lock         # 租约存活探测锁（持有者保持 flock）
+│   └── block-<hash>.lock         # 每块读共享 / GC 排他锁
+└── gc.lock                       # 全局 GC 单实例锁
+```
+
+块大小在创建卷时固定（64B ~ 1MiB），卷长必须是块大小的整数倍。全零块不产生
+块文件。
+
+## 2. SQLite 元数据 schema
+
+```sql
+schema_meta(key, value)
+volumes(id, name, block_size, size, state, head_root_id, created_at, deleted_at)
+  -- 活跃卷名唯一（部分唯一索引）；state = 'active' | 'deleted'
+snapshots(id, volume_id, root_id, state, created_at, deleted_at)
+  -- state = 'active' | 'deleted'；root_id 是冻结的版本
+roots(id, volume_id, parent_id, created_at)
+  -- 版本 DAG 节点；parent_id 指向上一版本，根为共享锚点 '__empty__'
+entries(root_id, lba, state, hash)
+  -- PRIMARY KEY(root_id, lba)；state = 'data' | 'zero'
+  -- data: hash 为块内容的 sha256；zero: 显式零墓碑，hash 为空串
+readers(id, lease_kind, created_at)      -- 'read' | 'write' 租约
+pins(reader_id, hash)                    -- 写暂存期间对块的保护
+gc_jobs(id, started_at, finished_at, reaped, detail)
+```
+
+连接参数：`journal_mode=WAL`、`synchronous=FULL`、`busy_timeout=30s`、
+`foreign_keys=ON`，应用层显式 `BEGIN IMMEDIATE` / `COMMIT`。
+
+### 读解析（root 链）
+对 `(head_root_id, lba)`，从当前 root 沿 `parent_id` 向上，第一个定义了该 lba
+的 entry 生效；整条链都没有则视为隐式零。`state='zero'` 的 entry 是显式墓碑，
+解析到此停止，父层同 lba 的数据被遮蔽。
+
+## 3. 写事务的原子性与持久性
+
+一次（可能跨多块的）写入在**单个 SQLite 事务**内完成：
+
+1. `BEGIN IMMEDIATE`，取每卷排他 `flock`（跨进程串行化同卷写者与快照）。
+2. 解析受影响 lba 的旧内容（部分块改写时读出旧块并在内存合并）。
+3. 对每个新内容块：
+   * 全零 -> 记 `zero` entry，不写文件；
+   * 否则计算 sha256，若 `blocks/` 中不存在，则写 `tmp/` → `fsync` →
+     原子 `rename` 到 `blocks/xx/<hash>` → `fsync` 目录，并在 pins 表登记保护。
+4. 插入新 root（parent = 旧 head）与全部新 entries，翻转 `volumes.head_root_id`，
+   解除暂存 pin，`COMMIT`。
+
+**顺序保证**：块文件及其目录项在元数据提交前已落盘，因此提交后任何被引用的块
+都已崩溃安全。元数据 commit 使整次写同时可见；崩溃在 commit 之前则整次写不可见
+（暂存文件成为垃圾，由 GC/启动对账回收）。SQLite WAL + FULL sync 保证已提交事务
+不丢。
+
+## 4. 快照与克隆
+
+* **快照**：在卷锁内把当前 `head_root_id`（空卷用 `'__empty__'` 锚点）写入
+  `snapshots`，与写事务互斥，故只可能落在完整写事务的前/后。
+* **克隆**：插入一个新的空 root，其 `parent_id` = 快照的 `root_id`，并建一个
+  head 指向它的新卷。不复制任何块；读解析自然穿过父链得到快照内容。克隆之后的
+  写只在克隆自己的新 root 上追加 entries，原卷与兄弟克隆互不影响。
+* **discard**：插入一个含若干 `zero` 墓碑 entry 的新 root，遮蔽整条父链。
+
+## 5. 可达性与垃圾回收
+
+### 5.1 可达 root 闭包
+* 每个**活跃快照**的 root 是锚点，其完整父链子图全部保留（克隆随时可能基于它）。
+* 每个**活跃卷**只保留当前 `head_root_id` 本身；head 之上、又不在任何锚点子图
+  内的版本是无锚点的**私有历史**，可以删除。
+* 共享锚点 `'__empty__'` 永远保留。
+
+### 5.2 root DAG 压缩（删除私有历史但不改变读语义）
+设 root `C` 存活，而其父链经过若干将被删除的 root `D1, D2, ...`：
+
+1. 从 `C` 的直接父开始向上遍历死链（最近的祖先优先）；
+2. 对每个死 root 的每个 lba，只有当 `C` 当前未定义该 lba 时，才把该 entry
+   物化（复制）到 `C`——`C` 自身及更近祖先的条目始终遮蔽更远祖先；
+3. 把 `C.parent_id` 重指到链上第一个存活祖先；链走到底则指向 `'__empty__'`，
+   保证不存在悬挂的 NULL 父指针；
+4. 最后删除所有死 root 及其 entries。
+
+压缩后对 `C` 的任意 lba 解析结果与压缩前逐字节相同。块哈希随后重新计算可达集。
+
+### 5.3 块文件回收
+对每个在磁盘上但不在可达哈希集内的块：
+
+1. 尝试非阻塞获取该块的排他 `flock`；被读线程持有共享锁则跳过（计 busy）。
+2. 在排他锁内**复查 entries 表**：若该内容寻址块仍被任何 entry 引用（例如并发
+   写新引用了相同内容），跳过（计 referenced）。
+3. 否则 `rename` 到 `trash/`（fsync 两个目录）再 `unlink`，真正释放数据文件。
+
+内容寻址 + 不可变块意味着：读即使在无锁窗口遇到文件消失，重试解析也只会得到
+另一个现存块或显式零，绝不会读到陈旧或撕裂数据。
+
+### 5.4 读屏障（在途读完成保证）
+GC 对 root DAG 的压缩会改写父指针，而一个已经开始的读必须能完成——即使其卷在
+读取过程中被删除。为此设置一把独立于 SQLite 的进程级 `flock`（
+`locks/read-barrier.lock`）：
+
+* 每次读在**共享锁**内完成「只读事务解析 + 打开所需块文件」全过程，多个读并发；
+* GC 仅在其元数据压缩事务期间持有该锁的**排他锁**，等待所有在途读结束，并在这
+  个很短的窗口内阻止新读进入压缩；块文件的物理回收仍逐块加锁，读随即恢复。
+
+该屏障是纯 `flock`，不经过 SQLite 写锁，因此不阻塞写者；GC 的外层 `gc.lock`
+与读屏障是两把不同的锁，且每条 GC 路径只获取一次 `gc.lock`（见 5.5），避免同
+进程多 fd 对同一文件 `flock` 自死锁。
+
+### 5.5 租约与强杀
+* 写租约在 `locks/reader-<rid>.lock` 上保持排他 flock；进程被 SIGKILL 后锁由
+  内核自动释放。GC 通过能否再次获取该锁判断租约死活，清理其 readers/pins 行。
+* `tmp/` 中无存活写者持有的暂存文件、`trash/` 中遗留文件，在 GC 与启动
+  `reconcile()` 中回收；因此回收可在重启后继续，不需要删除标记常驻。
+
+## 6. 多进程
+
+* 多个 web 进程打开同一目录、各自持有 SQLite 连接；WAL 允许多读单写，
+  `busy_timeout` 处理瞬时写竞争。
+* 每卷 `flock` 保证同卷写/快照跨进程串行；全局 `gc.lock` 保证 GC 单实例。
+* 后台 GC 线程在每个进程内都可运行，但只有抢到 `gc.lock` 的进程实际回收。
+* 锁的获取必须遵循「一把锁一个 fd」：后台调度器以非阻塞方式拿到 `gc.lock`
+  后调用无锁内核 `_gc_locked()`，HTTP 触发的 `gc()` 则自行加锁后进入同一内核。
+  绝不能在已持有 `gc.lock` 的同一进程里用**另一个 fd** 再次 `flock` 同一文件——
+  Linux 会把它当作冲突而永久阻塞（同进程自死锁）。读屏障锁同理，读只取共享、
+  GC 只取排他，互不嵌套第二把同名锁。
+
+## 7. 崩溃恢复对账（启动时 `reconcile()`）
+
+1. 清除锁已释放的死租约及其 pins；
+2. 删除 `tmp/` 中无存活写者的暂存文件；
+3. 清空 `trash/` 中上次中断回收的残留；
+4. 元数据由 SQLite WAL 自动恢复到最后一个已提交事务；
+5. `verify()` 可随时核对每个可达块存在且 sha256 匹配，确保克隆不会悬挂到
+   不存在的块。

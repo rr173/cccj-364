@@ -6,6 +6,9 @@
 卷由固定大小的逻辑块组成，支持按字节偏移读写；一次写入可跨多个块，并且
 **全成或全败**。未写区域读零，越界访问被拒绝。支持任意时刻创建只读快照、从快照
 O(1) 创建独立可写克隆、按整块 discard 遮蔽父层，以及真正释放磁盘空间的垃圾回收。
+还支持把活跃卷**在线迁移**到同一主机上另一个存储目录：源端在搬运期间持续服务，
+切换后目标端接管原卷 ID/名称/大小/内容，旧地址明确告知新位置（见
+[`docs/MIGRATION.md`](docs/MIGRATION.md)）。
 
 ## 为什么能做到这些（核心设计）
 
@@ -44,13 +47,16 @@ blockvault/
 ├── src/blockvault/
 │   ├── __init__.py
 │   ├── store.py            # 存储引擎（CoW、快照、克隆、discard、GC、恢复）
-│   ├── api.py              # FastAPI 应用 + 后台 GC 调度
+│   ├── migration.py        # 在线卷迁移（后台拷贝、追赶、切换、取消、续传）
+│   ├── api.py              # FastAPI 应用 + 后台 GC / 迁移调度
 │   └── cli.py              # 进程入口
 └── tests/
     ├── conftest.py
     ├── test_engine.py      # 引擎功能：跨块写、快照、克隆、discard、GC
     ├── test_compaction.py  # root DAG 压缩、共享/独立 GC、运行时大卷
     ├── test_api.py         # HTTP 接口（ASGI 进程内客户端）
+    ├── test_migration.py   # 迁移引擎：并发写/清零、取消、冲突、GC 保护、续传
+    ├── test_migration_api.py# 迁移 HTTP：真实 uvicorn 双目录、SIGKILL 恢复
     └── test_multiprocess.py# 多进程共享目录 + SIGKILL 强杀恢复
 ```
 
@@ -103,6 +109,29 @@ curl -s localhost:8080/api/v1/verify
 curl -s localhost:8080/api/v1/stats
 ```
 
+### 在线迁移到另一个存储目录
+
+先在同一主机上准备好目标存储目录（由另一个 BlockVault 进程服务，可有独立的多个
+web 进程）：
+
+```bash
+# 发起（后台搬运；request_id 可选，用于幂等重试）
+curl -s -XPOST localhost:8080/api/v1/migrations \
+  -H 'content-type: application/json' \
+  -d '{"volume_id":"<id>","target_store":"/var/lib/blockvault/tgt","request_id":"m-001"}'
+
+# 查询进度
+curl -s localhost:8080/api/v1/migrations/m-001
+
+# 切换前取消 / 失败后继续
+curl -s -XPOST localhost:8080/api/v1/migrations/m-001/cancel
+curl -s -XPOST localhost:8080/api/v1/migrations/m-001/continue
+```
+
+完成后源端旧地址对该卷的请求返回 `503`，JSON 里带 `new_location` 指明新存储目录；
+目标端用**同一个卷 ID/名称**独立服务读写，不再依赖源目录。详见
+[`docs/MIGRATION.md`](docs/MIGRATION.md)。
+
 ## 运行测试
 
 ```bash
@@ -112,4 +141,5 @@ PYTHONPATH=src python -m pytest -q
 测试载荷全部是**运行时生成的小字节数组**（确定性 pattern），不提交任何整盘镜像。
 多进程测试会真实拉起 uvicorn 子进程并在写入/GC 过程中发送 `SIGKILL`，再重启
 校验：已确认写不丢、未确认写整体出现或不出现、克隆不会悬挂到缺失块、暂存垃圾在
-重启后继续回收。
+重启后继续回收。迁移测试在另一个独立进程里对源卷持续做跨块写与清零，同时完成
+在线迁移，并演示搬运/切换中断（SIGKILL）后的查询、续传、取消与目标端独立接管。

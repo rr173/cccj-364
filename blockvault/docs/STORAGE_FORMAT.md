@@ -9,14 +9,22 @@
 │   └── xx/
 │       └── <64 位 sha256 hex>     # 不可变块载荷，按哈希前两字节分桶
 ├── tmp/
-│   └── <rid>-<lba>-<hash>-<uuid> # 写事务的暂存文件，rename 后进入 blocks/
+│   ├── <rid>-<lba>-<hash>-<uuid> # 写事务的暂存文件，rename 后进入 blocks/
+│   └── migration/                # 在线迁移的暂存文件（独立回收，见 MIGRATION.md）
 ├── trash/
 │   └── <hash>-<uuid>             # GC 摘除、待 unlink 的块
 ├── locks/
 │   ├── vol-<vid>.lock            # 每卷写/快照排他锁
 │   ├── reader-<rid>.lock         # 租约存活探测锁（持有者保持 flock）
 │   └── block-<hash>.lock         # 每块读共享 / GC 排他锁
-└── gc.lock                       # 全局 GC 单实例锁
+├── gc.lock                       # 全局 GC 单实例锁
+└── migration-coord/              # 仅源端：在线迁移的协调状态（见 MIGRATION.md）
+    ├── source.flock
+    ├── target.flock
+    └── job-<request_id>/
+        ├── job.flock
+        ├── state.json
+        └── cancel.flag           # 协作式取消标记（无锁，块边界轮询）
 ```
 
 块大小在创建卷时固定（64B ~ 1MiB），卷长必须是块大小的整数倍。全零块不产生
@@ -27,7 +35,10 @@
 ```sql
 schema_meta(key, value)
 volumes(id, name, block_size, size, state, head_root_id, created_at, deleted_at)
-  -- 活跃卷名唯一（部分唯一索引）；state = 'active' | 'deleted'
+  -- 活跃卷名唯一（部分唯一索引）；
+  -- state = 'active' | 'deleted' | 'migrating' | 'migrated'
+  --   migrating: 目标端隐藏的迁移半成品，常规接口不可见
+  --   migrated : 源端切换后已迁出的卷，旧地址请求返回 503 + 新位置
 snapshots(id, volume_id, root_id, state, created_at, deleted_at)
   -- state = 'active' | 'deleted'；root_id 是冻结的版本
 roots(id, volume_id, parent_id, created_at)
@@ -35,8 +46,10 @@ roots(id, volume_id, parent_id, created_at)
 entries(root_id, lba, state, hash)
   -- PRIMARY KEY(root_id, lba)；state = 'data' | 'zero'
   -- data: hash 为块内容的 sha256；zero: 显式零墓碑，hash 为空串
-readers(id, lease_kind, created_at)      -- 'read' | 'write' 租约
+readers(id, lease_kind, created_at)      -- 'read' | 'write' | 'migration' 租约
 pins(reader_id, hash)                    -- 写暂存期间对块的保护
+migration_pins(request_id, hash, created_at)
+  -- 在线迁移暂存块的持久保护；发布前块只由此锚定，GC 不可回收
 gc_jobs(id, started_at, finished_at, reaped, detail)
 ```
 
@@ -140,8 +153,22 @@ GC 对 root DAG 的压缩会改写父指针，而一个已经开始的读必须�
 ## 7. 崩溃恢复对账（启动时 `reconcile()`）
 
 1. 清除锁已释放的死租约及其 pins；
-2. 删除 `tmp/` 中无存活写者的暂存文件；
-3. 清空 `trash/` 中上次中断回收的残留；
-4. 元数据由 SQLite WAL 自动恢复到最后一个已提交事务；
-5. `verify()` 可随时核对每个可达块存在且 sha256 匹配，确保克隆不会悬挂到
+2. 删除 `tmp/` 中无存活写者的暂存文件（不含 `tmp/migration/` 子目录）；
+3. 清理 `tmp/migration/` 中既无 `migration_pins` 保护、又不被任何 entry 引用的
+   孤儿迁移暂存文件；
+4. 清空 `trash/` 中上次中断回收的残留；
+5. 元数据由 SQLite WAL 自动恢复到最后一个已提交事务；
+6. `verify()` 可随时核对每个可达块存在且 sha256 匹配，确保克隆不会悬挂到
    不存在的块。
+
+## 8. 在线迁移相关的回收不变量
+
+* 目标端隐藏卷（`state='migrating'`）在发布前不产生 entry，其暂存块仅由
+  `migration_pins` 锚定。GC 的可达闭包把 migration pin 并入保护集合，逐块回收前
+  也复查该表，因此迁移仍需的块不会被回收；取消或发布（同事务删除 pin）后不再使用
+  的块才按普通可达性规则释放。
+* 迁移暂存文件位于独立的 `tmp/migration/`，常规写暂存回收不扫描它；其专用回收只
+  删除无 pin、无引用的孤儿文件，杜绝 GC 在 `rename` 前误删在途载荷的竞态。
+* 源端迁移中的块由迁移读租约的 `pins` 保护；卷切换为 `migrated` 后，其私有历史
+  按第 5 节 DAG 压缩正常回收，活跃快照锚点与其块继续保留。
+* 完整的在线迁移协议、状态机与崩溃/取消语义见 [`MIGRATION.md`](MIGRATION.md)。

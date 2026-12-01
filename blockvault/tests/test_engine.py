@@ -387,7 +387,7 @@ def test_gc_concurrent_with_readers(store):
         t.join(timeout=10)
     assert not errors
     assert store.verify()["ok"]
-    assert os.listdir(store.tmp_dir) == []
+    assert [n for n in os.listdir(store.tmp_dir) if os.path.isfile(os.path.join(store.tmp_dir, n))] == []
     assert os.listdir(store.trash_dir) == []
 
 
@@ -413,7 +413,7 @@ def test_startup_reconcile_clears_staging_and_trash(tmp_path):
     open(os.path.join(s1.tmp_dir, "deadwriter-0-" + "a" * 64 + "-junk"), "wb").write(b"x")
     open(os.path.join(s1.trash_dir, "deadblock"), "wb").write(b"y")
     s2 = Store(str(tmp_path / "s"))  # reopening runs reconcile()
-    assert os.listdir(s2.tmp_dir) == []
+    assert [n for n in os.listdir(s2.tmp_dir) if os.path.isfile(os.path.join(s2.tmp_dir, n))] == []
     assert os.listdir(s2.trash_dir) == []
     assert s2.read(vid, 0, 2 * BS) == pattern(0) + pattern(1)
 
@@ -535,4 +535,4 @@ def test_partial_write_failure_rolls_back_entire_transaction(store, monkeypatch)
     store.gc()
     assert store.verify()["ok"]
     # staged garbage from the aborted transaction is reclaimed
-    assert os.listdir(store.tmp_dir) == []
+    assert [n for n in os.listdir(store.tmp_dir) if os.path.isfile(os.path.join(store.tmp_dir, n))] == []

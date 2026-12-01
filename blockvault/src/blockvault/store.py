@@ -56,6 +56,16 @@ MIN_BLOCK_SIZE = 64
 MAX_BLOCK_SIZE = 1 << 20  # 1 MiB
 MAX_VOLUME_BLOCKS = 1 << 28
 
+# Additional volume states used by online migration (see migration.py):
+#   'migrating' - hidden half-finished copy living on the target store; it is
+#                 never exposed by the regular volume/IO APIs;
+#   'migrated'  - source-side row after cutover; the bytes now live in another
+#                 store directory and old-address requests are redirected.
+VOL_STATE_ACTIVE = "active"
+VOL_STATE_DELETED = "deleted"
+VOL_STATE_MIGRATING = "migrating"
+VOL_STATE_MIGRATED = "migrated"
+
 
 # --------------------------------------------------------------------------- #
 # Errors
@@ -140,13 +150,27 @@ class Store:
         os.makedirs(self.path, exist_ok=True)
         self.blocks_dir = os.path.join(self.path, "blocks")
         self.tmp_dir = os.path.join(self.path, "tmp")
+        # Migration staging lives in its own subdirectory: the regular tmp
+        # sweep (which only knows about write-lease staging files) must never
+        # touch an in-flight migration payload.
+        self.migration_tmp_dir = os.path.join(self.path, "tmp", "migration")
         self.trash_dir = os.path.join(self.path, "trash")
         self.locks_dir = os.path.join(self.path, "locks")
-        for d in (self.blocks_dir, self.tmp_dir, self.trash_dir, self.locks_dir):
+        for d in (
+            self.blocks_dir,
+            self.tmp_dir,
+            self.migration_tmp_dir,
+            self.trash_dir,
+            self.locks_dir,
+        ):
             os.makedirs(d, exist_ok=True)
         self.db_path = os.path.join(self.path, "meta.sqlite")
         self.gc_lock_path = os.path.join(self.path, "gc.lock")
         self.read_barrier_path = os.path.join(self.locks_dir, "read-barrier.lock")
+        # Test hook: artificial delay inside ingest_block(), used to make a
+        # SIGKILL land deterministically in the middle of a multi-block copy.
+        # Production deployments leave the env var unset (zero delay).
+        self._ingest_delay = float(os.environ.get("BLOCKVAULT_INGEST_DELAY", "0"))
         self._connect_init()
         self.reconcile()
 
@@ -229,6 +253,14 @@ class Store:
                     reaped INTEGER NOT NULL DEFAULT 0,
                     detail TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS migration_pins (
+                    request_id TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (request_id, hash)
+                );
+                CREATE INDEX IF NOT EXISTS ix_migration_pins_hash
+                    ON migration_pins(hash);
                 """
             )
             row = conn.execute(
@@ -422,11 +454,35 @@ class Store:
         row = conn.execute("SELECT * FROM volumes WHERE id=?", (vid,)).fetchone()
         if row is None:
             raise NotFound(f"volume {vid!r} does not exist")
-        if row["state"] != "active":
-            raise NotFound(f"volume {vid!r} has been deleted")
+        if row["state"] == VOL_STATE_MIGRATING:
+            # Hidden half-finished migration copy: never reachable through
+            # the regular APIs.
+            raise NotFound(f"volume {vid!r} is not accessible on this store")
+        if row["state"] != VOL_STATE_ACTIVE:
+            raise NotFound(f"volume {vid!r} has been deleted or moved")
         return row
 
-    def get_volume(self, vid: str) -> VolumeInfo:
+    def _guard_migration(self, vid: str, write_op: bool) -> None:
+        """Refuse IO for a volume that is quiescing or has migrated away."""
+        # Lazy import: migration.py imports Store from this module.
+        from .migration import MigrationManager
+
+        MigrationManager(self).check_volume_access(vid, write_op)
+
+    def get_volume(self, vid: str, *, check_migration: bool = True) -> VolumeInfo:
+        # Migration admission (503/redirect) is enforced on the IO paths via
+        # _guard_migration; a migrated-away row is simply not an active volume
+        # anymore, so the volume lookup itself answers 404 like a deleted one.
+        if check_migration:
+            conn0 = self._connect()
+            try:
+                row0 = conn0.execute(
+                    "SELECT state FROM volumes WHERE id=?", (vid,)
+                ).fetchone()
+            finally:
+                conn0.close()
+            if row0 is not None and row0["state"] == VOL_STATE_ACTIVE:
+                self._guard_migration(vid, write_op=False)
         conn = self._connect()
         try:
             row = self._get_volume_row(conn, vid)
@@ -509,6 +565,18 @@ class Store:
         return self.get_volume(vid)
 
     def delete_volume(self, vid: str) -> None:
+        from .migration import ST_CANCELLED, ST_FAILED, ST_COMPLETED, MigrationManager
+
+        job = MigrationManager(self).find_job_for_volume(vid)
+        if job is not None and job["state"] not in (
+            ST_CANCELLED,
+            ST_FAILED,
+            ST_COMPLETED,
+        ):
+            raise Conflict(
+                f"volume {vid!r} has an in-flight migration "
+                f"{job['request_id']} (state={job['state']}); cancel it first"
+            )
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -530,6 +598,7 @@ class Store:
         # In-flight reads keep their lease + open fds and finish normally.
 
     def create_snapshot(self, vid: str, snapshot_id: Optional[str] = None) -> SnapshotInfo:
+        self._guard_migration(vid, write_op=True)
         conn = self._connect()
         try:
             # Volume lock makes the snapshot point strictly before or after
@@ -723,6 +792,7 @@ class Store:
             )
 
     def read(self, vid: str, offset: int, length: int) -> bytes:
+        self._guard_migration(vid, write_op=False)
         if length == 0:
             self.get_volume(vid)  # existence/deleted check
             return b""
@@ -823,6 +893,7 @@ class Store:
     # Writes (atomic, possibly multi-block)
     # ------------------------------------------------------------------ #
     def write(self, vid: str, offset: int, data: bytes) -> int:
+        self._guard_migration(vid, write_op=True)
         vol = self.get_volume(vid)
         length = len(data)
         self._check_range(vol, offset, length)
@@ -924,6 +995,7 @@ class Store:
     # Discard (whole-block zeroing that masks parent data)
     # ------------------------------------------------------------------ #
     def discard(self, vid: str, offset: int, length: int) -> int:
+        self._guard_migration(vid, write_op=True)
         vol = self.get_volume(vid)
         self._check_range(vol, offset, length)
         bs = vol.block_size
@@ -1047,7 +1119,16 @@ class Store:
             r["hash"]
             for r in conn.execute("SELECT DISTINCT hash FROM pins WHERE hash != ''")
         }
-        return reachable_roots, hashes, pins
+        # Blocks staged for an in-flight migration are not referenced by any
+        # entry yet (the hidden volume is only published at cutover), so the
+        # durable migration pins keep them reachable for GC purposes.
+        migration_pins = {
+            r["hash"]
+            for r in conn.execute(
+                "SELECT DISTINCT hash FROM migration_pins WHERE hash != ''"
+            )
+        }
+        return reachable_roots, hashes, pins | migration_pins
 
     def _scan_block_files(self) -> set[str]:
         found: set[str] = set()
@@ -1076,13 +1157,19 @@ class Store:
                 raise
             # Under the exclusive lock no reader can be opening this file.
             # Re-check live metadata: a concurrent writer may have referenced
-            # this content-addressed block after the GC snapshot was taken.
+            # this content-addressed block after the GC snapshot was taken,
+            # or an in-flight migration may be staging it.
             conn = self._connect()
             try:
                 referenced = conn.execute(
                     "SELECT 1 FROM entries WHERE hash=? LIMIT 1",
                     (block_hash,),
                 ).fetchone()
+                if not referenced:
+                    referenced = conn.execute(
+                        "SELECT 1 FROM migration_pins WHERE hash=? LIMIT 1",
+                        (block_hash,),
+                    ).fetchone()
             finally:
                 conn.close()
             if referenced:
@@ -1148,7 +1235,10 @@ class Store:
                 conn.close()
 
         on_disk = self._scan_block_files()
-        unreachable = on_disk - reachable_hashes
+        # pin_hashes includes both write-lease pins and durable migration
+        # pins, so blocks staged for an in-flight migration are never reaped
+        # before the hidden target volume references them.
+        unreachable = on_disk - reachable_hashes - pin_hashes
         reaped = busy = 0
         for h in sorted(unreachable):
             outcome = self._reap_block(h)
@@ -1158,6 +1248,7 @@ class Store:
                 busy += 1
 
         tmp_reaped = self._reap_tmp()
+        migration_tmp_reaped = self._reap_migration_tmp()
         trash_reaped = self._empty_trash()
 
         conn = self._connect()
@@ -1264,7 +1355,8 @@ class Store:
     def _reap_tmp(self, max_age: float = 3600.0) -> int:
         """Remove staged files. Young files of live writers are lease-pinned
         via the pins table; anything older than max_age is from a dead writer
-        regardless of age bookkeeping."""
+        regardless of age bookkeeping.  Migration staging files live in the
+        tmp/migration subdirectory and are handled separately."""
         now = time.time()
         count = 0
         conn = self._connect()
@@ -1280,6 +1372,9 @@ class Store:
             conn.close()
         for name in os.listdir(self.tmp_dir):
             path = os.path.join(self.tmp_dir, name)
+            if not os.path.isfile(path):
+                # subdirectories (e.g. tmp/migration) are not write staging
+                continue
             try:
                 age = now - os.stat(path).st_mtime
                 parts = name.split("-")
@@ -1294,6 +1389,50 @@ class Store:
                 continue
         if count:
             fsync_dir(self.tmp_dir)
+        return count
+
+    def _reap_migration_tmp(self) -> int:
+        """
+        Remove orphaned migration staging files.
+
+        A staging file is garbage only when its block hash is referenced by no
+        live migration pin and no metadata entry — i.e. the migration that
+        created it was cancelled or died before publishing.  Files still
+        protected by migration_pins are always retained.
+        """
+        if not os.path.isdir(self.migration_tmp_dir):
+            return 0
+        conn = self._connect()
+        try:
+            pinned = {
+                r["hash"]
+                for r in conn.execute(
+                    "SELECT DISTINCT hash FROM migration_pins"
+                )
+            }
+            referenced = {
+                r["hash"]
+                for r in conn.execute(
+                    "SELECT DISTINCT hash FROM entries WHERE state='data'"
+                )
+            }
+        finally:
+            conn.close()
+        count = 0
+        for name in os.listdir(self.migration_tmp_dir):
+            # name format: <request_id>-<hash>-<uuid>; the hash is the middle
+            # token, but derive defensively by matching a 64-hex substring.
+            hashes = [p for p in name.split("-") if len(p) == 64]
+            h = hashes[0] if hashes else ""
+            if h and (h in pinned or h in referenced):
+                continue
+            try:
+                os.unlink(os.path.join(self.migration_tmp_dir, name))
+                count += 1
+            except FileNotFoundError:
+                continue
+        if count:
+            fsync_dir(self.migration_tmp_dir)
         return count
 
     def _empty_trash(self) -> int:
@@ -1328,8 +1467,10 @@ class Store:
         finally:
             conn.close()
         self._reap_tmp(max_age=0.0)
+        self._reap_migration_tmp()
         self._empty_trash()
         fsync_dir(self.tmp_dir)
+        fsync_dir(self.migration_tmp_dir)
         fsync_dir(self.trash_dir)
 
     # ------------------------------------------------------------------ #
@@ -1348,7 +1489,15 @@ class Store:
             entries = conn.execute("SELECT COUNT(*) c FROM entries").fetchone()["c"]
             readers = conn.execute("SELECT COUNT(*) c FROM readers").fetchone()["c"]
             block_files = len(self._scan_block_files())
-            tmp_files = len(os.listdir(self.tmp_dir))
+            tmp_files = sum(
+                1 for n in os.listdir(self.tmp_dir)
+                if os.path.isfile(os.path.join(self.tmp_dir, n))
+            )
+            migration_tmp_files = (
+                len(os.listdir(self.migration_tmp_dir))
+                if os.path.isdir(self.migration_tmp_dir)
+                else 0
+            )
             trash_files = len(os.listdir(self.trash_dir))
             return {
                 "active_volumes": vol,
@@ -1358,6 +1507,7 @@ class Store:
                 "live_readers": readers,
                 "block_files": block_files,
                 "tmp_files": tmp_files,
+                "migration_tmp_files": migration_tmp_files,
                 "trash_files": trash_files,
             }
         finally:
@@ -1386,3 +1536,293 @@ class Store:
             "missing": missing,
             "corrupt": corrupt,
         }
+
+    def close(self) -> None:
+        """Release per-process resources.
+
+        A Store currently holds no persistent connection (every operation
+        opens and closes its own SQLite connection), so closing is a no-op;
+        keeping the method lets migration code treat stores uniformly and
+        future connection pooling slot in here.
+        """
+        return None
+
+    # ------------------------------------------------------------------ #
+    # Online migration support (driven by blockvault.migration)
+    # ------------------------------------------------------------------ #
+    def create_hidden_volume(
+        self, volume_id: str, name: str, size: int, block_size: int
+    ) -> None:
+        """Create the target-side, API-invisible 'migrating' volume row."""
+        now = time.time()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO volumes(id, name, block_size, size, state,"
+                " head_root_id, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)",
+                (
+                    volume_id,
+                    name,
+                    block_size,
+                    size,
+                    VOL_STATE_MIGRATING,
+                    now,
+                ),
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def delete_hidden_volume(self, volume_id: str) -> None:
+        """Remove a hidden migration copy and its private roots/entries."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT state, head_root_id FROM volumes WHERE id=?",
+                (volume_id,),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                return
+            if row["state"] != VOL_STATE_MIGRATING:
+                conn.rollback()
+                raise Conflict(
+                    f"volume {volume_id!r} is not a hidden migration copy"
+                )
+            # The hidden volume owns a private root chain (created at publish
+            # time); remove it explicitly.  Before publish head_root_id is
+            # NULL and there is nothing beyond the volume row.
+            head = row["head_root_id"]
+            if head is not None:
+                stack = [head]
+                seen: set[str] = set()
+                while stack:
+                    cur = stack.pop()
+                    if cur in seen or cur == "__empty__":
+                        continue
+                    seen.add(cur)
+                    conn.execute(
+                        "DELETE FROM entries WHERE root_id=?", (cur,)
+                    )
+                    prow = conn.execute(
+                        "SELECT parent_id FROM roots WHERE id=?", (cur,)
+                    ).fetchone()
+                    conn.execute("DELETE FROM roots WHERE id=?", (cur,))
+                    if prow is not None and prow["parent_id"]:
+                        stack.append(prow["parent_id"])
+            conn.execute("DELETE FROM volumes WHERE id=?", (volume_id,))
+            conn.execute(
+                "INSERT INTO gc_jobs(started_at) VALUES (?)", (time.time(),)
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def add_migration_pin(self, request_id: str, block_hash: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO migration_pins(request_id, hash,"
+                " created_at) VALUES (?, ?, ?)",
+                (request_id, block_hash, time.time()),
+            )
+        finally:
+            conn.close()
+
+    def clear_migration_pins(self, request_id: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                "DELETE FROM migration_pins WHERE request_id=?", (request_id,)
+            )
+        finally:
+            conn.close()
+
+    def block_present_and_valid(self, block_hash: str) -> bool:
+        """True iff the immutable block exists locally and matches its hash."""
+        if not block_hash:
+            return False
+        path = self.block_path(block_hash)
+        if not os.path.exists(path):
+            return False
+        try:
+            with open(path, "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest() == block_hash
+        except OSError:
+            return False
+
+    def ingest_block(self, request_id: str, block_hash: str, payload: bytes) -> None:
+        """
+        Durably stage one transferred block, idempotently.
+
+        The payload is verified against its content hash, written through
+        tmp/ + fsync + atomic rename exactly like a local write, and protected
+        by a durable migration pin until the volume is published.  A retry
+        after a crash re-validates the existing file and moves no payload.
+        """
+        if hashlib.sha256(payload).hexdigest() != block_hash:
+            raise BadRequest(
+                f"transferred block checksum mismatch (want {block_hash})"
+            )
+        if self._ingest_delay:
+            time.sleep(self._ingest_delay)
+        target = self.block_path(block_hash)
+        if not self.block_present_and_valid(block_hash):
+            # Pin before any byte lands in tmp/migration: GC's migration-tmp
+            # sweep treats a staging file whose hash is migration-pinned as
+            # protected, so there is no unprotected window at all.
+            self.add_migration_pin(request_id, block_hash)
+            tmp_path = os.path.join(
+                self.migration_tmp_dir,
+                f"{request_id}-{block_hash}-{uuid.uuid4().hex}",
+            )
+            fd = os.open(
+                tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
+            try:
+                os.write(fd, payload)
+                fsync_file(fd)
+            finally:
+                os.close(fd)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.rename(tmp_path, target)
+            fsync_dir(os.path.dirname(target))
+        # Re-assert the durable pin on every ingest (including the
+        # already-present fast path) so a concurrent GC can never observe the
+        # block file without its protection, even when this block was first
+        # staged by an earlier pass whose pin insert raced with GC.
+        self.add_migration_pin(request_id, block_hash)
+
+    def assert_migration_pins(self, request_id: str, hashes: list[str]) -> None:
+        """Idempotently (re)assert durable pins for a whole transfer set."""
+        if not hashes:
+            return
+        now = time.time()
+        conn = self._connect()
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO migration_pins(request_id, hash,"
+                " created_at) VALUES (?, ?, ?)",
+                [(request_id, h, now) for h in hashes],
+            )
+        finally:
+            conn.close()
+
+    def publish_migrated_volume(
+        self,
+        request_id: str,
+        volume_id: str,
+        name: str,
+        size: int,
+        block_size: int,
+        entries: list[tuple[int, str, str]],
+    ) -> None:
+        """
+        Turn the hidden copy into a normal active volume.
+
+        A single self-contained root holds the *effective* content of the
+        source head (every lba materialised, explicit zeros included), so the
+        target never needs a cross-store parent chain.  The whole flip is one
+        SQLite transaction; its block payloads are already crash-safe on disk
+        and migration-pinned.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT state FROM volumes WHERE id=?", (volume_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(
+                    f"hidden volume {volume_id!r} vanished before publish"
+                )
+            if row["state"] == VOL_STATE_ACTIVE:
+                # Idempotent retry of an already-finished cutover: do not
+                # overwrite anything written after the takeover.
+                conn.rollback()
+                return
+            if row["state"] != VOL_STATE_MIGRATING:
+                conn.rollback()
+                raise Conflict(
+                    f"volume {volume_id!r} in unexpected state {row['state']!r}"
+                )
+            # Every data hash must be locally present and valid before the
+            # metadata can reference it (same ordering rule as local writes).
+            for lba, state, h in entries:
+                if state == "data" and not self.block_present_and_valid(h):
+                    raise BadRequest(
+                        f"block {h} for lba {lba} missing at publish"
+                    )
+            new_root = uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO roots(id, volume_id, parent_id, created_at)"
+                " VALUES (?, ?, '__empty__', ?)",
+                (new_root, volume_id, time.time()),
+            )
+            conn.executemany(
+                "INSERT INTO entries(root_id, lba, state, hash)"
+                " VALUES (?, ?, ?, ?)",
+                [(new_root, lba, state, h) for lba, state, h in entries],
+            )
+            conn.execute(
+                "UPDATE volumes SET state='active', head_root_id=? WHERE id=?",
+                (new_root, volume_id),
+            )
+            # The pins have served their purpose: the entries now anchor the
+            # blocks through normal reachability.
+            conn.execute(
+                "DELETE FROM migration_pins WHERE request_id=?", (request_id,)
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def mark_volume_migrated_away(self, volume_id: str) -> None:
+        """Source-side handover: the bytes now live in the target store."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT state FROM volumes WHERE id=?", (volume_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"volume {volume_id!r} does not exist")
+            if row["state"] == VOL_STATE_MIGRATED:
+                conn.rollback()
+                return
+            if row["state"] != VOL_STATE_ACTIVE:
+                conn.rollback()
+                raise Conflict(
+                    f"volume {volume_id!r} cannot migrate from state "
+                    f"{row['state']!r}"
+                )
+            conn.execute(
+                "UPDATE volumes SET state=?, deleted_at=?, head_root_id=NULL"
+                " WHERE id=?",
+                (VOL_STATE_MIGRATED, time.time(), volume_id),
+            )
+            # Its private history becomes GC-able; snapshot anchors stay.
+            conn.execute(
+                "INSERT INTO gc_jobs(started_at) VALUES (?)", (time.time(),)
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()

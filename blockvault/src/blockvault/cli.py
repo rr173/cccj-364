@@ -33,9 +33,19 @@ def main() -> None:
         default=float(os.environ.get("BLOCKVAULT_GC_INTERVAL", "30")),
         help="background GC interval seconds; 0 disables the background thread",
     )
+    parser.add_argument(
+        "--migration-interval",
+        type=float,
+        default=float(os.environ.get("BLOCKVAULT_MIGRATION_INTERVAL", "0.5")),
+        help="background migration pump interval seconds; 0 disables it",
+    )
     args = parser.parse_args()
 
-    app = create_app(os.path.abspath(args.store), gc_interval=args.gc_interval)
+    app = create_app(
+        os.path.abspath(args.store),
+        gc_interval=args.gc_interval,
+        migration_interval=args.migration_interval,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

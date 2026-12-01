@@ -7,7 +7,7 @@
 错误响应统一为：
 
 ```json
-{ "error": "NotFound|Conflict|BadRequest", "detail": "..." }
+{ "error": "NotFound|Conflict|BadRequest|MigrationUnavailable", "detail": "..." }
 ```
 
 | 含义               | HTTP 状态码 |
@@ -15,6 +15,7 @@
 | 参数/越界错误       | 400         |
 | 对象不存在或已删除  | 404         |
 | 名称冲突等          | 409         |
+| 卷切换中/已迁出     | 503（带 `Retry-After` 与新位置） |
 
 ## 健康与运维
 
@@ -104,6 +105,52 @@ GC 只回收真正无任何对象依赖的块。
 ```
 从快照创建独立可写卷。创建过程不复制载荷，克隆与快照、兄弟克隆之间共享底层
 块；此后任一方的写入互不影响（copy-on-write）。克隆的块大小/卷长与源卷一致。
+
+## 在线卷迁移 Migrations
+
+在同一主机的两个存储目录之间后台迁移一个活跃卷；目标端接管原卷 ID、名称、大小与
+内容，源端旧地址在切换后明确告知新位置。完整语义见 [`MIGRATION.md`](MIGRATION.md)。
+
+### `POST /api/v1/migrations` （202）
+```json
+{ "volume_id": "<vid>", "target_store": "/abs/path/to/target-store",
+  "request_id": "可选，自定义幂等 ID" }
+```
+* `target_store` 必须是已存在的、与源不同的存储目录。
+* 目标端已有相同卷 ID 或相同卷名（含隐藏半成品）时返回 409，原卷与目标端已有数据
+  都保留。
+* 不传 `request_id` 时服务端生成；**相同 `request_id` 重试是幂等的**：不会创建第二个
+  卷，也不会覆盖接管后在目标端写入的内容。
+* 搬运在后台进行，立即返回作业状态（`done=false`），通过进度接口轮询。
+
+### `GET /api/v1/migrations`
+列出本存储上的全部迁移作业。
+
+### `GET /api/v1/migrations/{rid}`
+查询单个作业，字段含 `state`（`initializing|copying|cutover|completed|cancelled|
+failed`）、`blocks_total/copied/verified`、`bytes_total/copied`、`error`、
+`new_location`、`done`。
+
+### `POST /api/v1/migrations/{rid}/cancel`
+切换前取消：源卷继续服务，目标端隐藏卷被删除、不残留可访问卷。已进入 `cutover`
+或已完成时返回 409。
+
+### `POST /api/v1/migrations/{rid}/continue`
+对 `failed` 作业继续执行，复用全部已校验块，不重传未变化的载荷。
+
+### 旧地址行为（503 与重定向）
+* `cutover` 窗口内，该卷的块读写/discard/快照返回 503，带 `Retry-After: 1`，提示
+  客户端稍后重试；
+* `completed` 后，对源端旧地址的该卷请求返回 503，并在 JSON 中明确给出新位置：
+
+```json
+{
+  "error": "MigrationUnavailable",
+  "detail": "volume ... has migrated to store /data/tgt ...; re-issue ...",
+  "request_id": "r1", "state": "completed",
+  "volume_id": "<原卷ID>", "new_location": "/data/tgt"
+}
+```
 
 ## 并发与一致性提示
 

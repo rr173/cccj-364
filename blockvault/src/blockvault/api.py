@@ -6,13 +6,18 @@ from __future__ import annotations
 
 import contextlib
 import threading
-import time
 from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from .migration import (
+    MigrationManager,
+    MigrationUnavailable,
+    ST_COMPLETED,
+    TERMINAL_STATES,
+)
 from .store import BadRequest, Store, StoreError
 
 MAX_BODY = 64 * 1024 * 1024  # cap a single request body at 64 MiB
@@ -40,6 +45,12 @@ class RangeBody(BaseModel):
 class DiscardBody(BaseModel):
     offset: int = Field(..., ge=0)
     length: int = Field(..., ge=0)
+
+
+class MigrationStart(BaseModel):
+    volume_id: str = Field(..., min_length=1, max_length=128)
+    target_store: str = Field(..., min_length=1, max_length=4096)
+    request_id: Optional[str] = Field(None, min_length=1, max_length=128)
 
 
 def _volume_dict(v) -> dict:
@@ -106,27 +117,161 @@ class GcScheduler:
         self._stop.set()
 
 
-def create_app(store_path: str, gc_interval: float = 30.0) -> FastAPI:
+class MigrationScheduler:
+    """Drives in-flight migrations in background threads.
+
+    Every web worker may run one of these; per-job flocks guarantee that a
+    single worker advances any given migration at a time, while query and
+    cancel requests stay served by every worker.  After a SIGKILL the durable
+    coordination files still describe the job, so a restarted process simply
+    picks it up on the next tick — no in-memory bookkeeping is required.
+    """
+
+    def __init__(
+        self,
+        migrations: MigrationManager,
+        interval: float,
+        run_async: bool = True,
+    ) -> None:
+        self.migrations = migrations
+        self.interval = interval
+        self.run_async = run_async
+        self._stop = threading.Event()
+        self._threads: dict[str, threading.Thread] = {}
+        self._guard = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="blockvault-migration", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        self._stop.wait(min(self.interval, 1.0))
+        while not self._stop.is_set():
+            try:
+                self.pump()
+            except Exception:  # pragma: no cover - background resilience
+                pass
+            self._stop.wait(self.interval)
+
+    def pump(self) -> None:
+        """
+        Ensure every non-terminal job has a live worker thread.
+
+        A worker that dies (an unexpected exception, an interpreter error or
+        a hard process kill that is later restarted) must not strand the job:
+        each tick re-evaluates liveness and adopts any job whose previous
+        worker is gone.  The per-job flock inside run() makes adoption safe —
+        a job still owned by a live worker is simply skipped by the newcomer.
+        """
+        for job in self.migrations.list_jobs():
+            rid = job["request_id"]
+            if job["state"] in TERMINAL_STATES:
+                with self._guard:
+                    self._threads.pop(rid, None)
+                continue
+            with self._guard:
+                t = self._threads.get(rid)
+                if t is not None and t.is_alive():
+                    continue
+                t = threading.Thread(
+                    target=self._worker,
+                    args=(rid,),
+                    name=f"migration-{rid[:8]}",
+                    daemon=True,
+                )
+                self._threads[rid] = t
+                t.start()
+
+    def _worker(self, rid: str) -> None:
+        # The per-job flock inside run() makes a losing worker a no-op; a
+        # failed pass is durably recorded and awaits explicit continuation.
+        try:
+            self.migrations.run(rid)
+        except Exception:
+            pass
+
+    def advance(self, rid: str) -> None:
+        """Run one state-machine step, synchronously or via a worker."""
+        if not self.run_async:
+            self.migrations.run(rid)
+            return
+        with self._guard:
+            t = self._threads.get(rid)
+            if t is not None and t.is_alive():
+                return
+            t = threading.Thread(
+                target=self._worker,
+                args=(rid,),
+                name=f"migration-{rid[:8]}",
+                daemon=True,
+            )
+            self._threads[rid] = t
+            t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+def create_app(
+    store_path: str,
+    gc_interval: float = 30.0,
+    migration_interval: float = 0.5,
+    migration_async: bool = True,
+) -> FastAPI:
     store = Store(store_path)
+    migrations = MigrationManager(store)
+    # Rebuild/repair migration housekeeping after an unclean shutdown.
+    migrations.recover()
     scheduler = GcScheduler(store, gc_interval)
+    migration_scheduler = MigrationScheduler(
+        migrations, migration_interval, run_async=migration_async
+    )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         scheduler.start()
+        migration_scheduler.start()
         try:
             yield
         finally:
             scheduler.stop()
+            migration_scheduler.stop()
 
-    app = FastAPI(title="blockvault", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="blockvault", version="1.1.0", lifespan=lifespan)
     app.state.store = store
+    app.state.migrations = migrations
     app.state.gc_scheduler = scheduler
+    app.state.migration_scheduler = migration_scheduler
 
     @app.exception_handler(StoreError)
     async def _store_error_handler(_: Request, exc: StoreError):
         return JSONResponse(
             status_code=exc.status,
             content={"error": type(exc).__name__, "detail": str(exc)},
+        )
+
+    @app.exception_handler(MigrationUnavailable)
+    async def _migration_unavailable_handler(_: Request, exc: MigrationUnavailable):
+        # 503 + Retry-After: clients are told to retry the cutover window or
+        # to re-issue the request at the advertised new location afterwards.
+        body = {"error": type(exc).__name__, "detail": str(exc)}
+        # The message always names the volume id; look its newest job up
+        # directly rather than parsing the human-readable string.
+        vid = getattr(exc, "volume_id", None)
+        job = migrations.find_job_for_volume(vid) if vid else None
+        if job is not None:
+            body["request_id"] = job["request_id"]
+            body["state"] = job["state"]
+            if job["state"] == ST_COMPLETED:
+                body["new_location"] = job["target_store"]
+                body["volume_id"] = job["volume_id"]
+        return JSONResponse(
+            status_code=exc.status, content=body, headers={"Retry-After": "1"}
         )
 
     # --------------------------------------------------------------- #
@@ -217,5 +362,35 @@ def create_app(store_path: str, gc_interval: float = 30.0) -> FastAPI:
     async def clone_snapshot(sid: str, body: CloneCreate):
         v = store.clone_snapshot(sid, body.name)
         return _volume_dict(v)
+
+    # --------------------------------------------------------------- #
+    # Online volume migration
+    # --------------------------------------------------------------- #
+    @app.post("/api/v1/migrations", status_code=202)
+    async def start_migration(body: MigrationStart):
+        info = migrations.start(
+            body.volume_id, body.target_store, body.request_id
+        )
+        # The bulk copy runs in the background; clients poll progress.
+        migration_scheduler.advance(info.request_id)
+        return info.to_dict()
+
+    @app.get("/api/v1/migrations")
+    async def list_migrations():
+        return [migrations._info(j).to_dict() for j in migrations.list_jobs()]
+
+    @app.get("/api/v1/migrations/{rid}")
+    async def migration_progress(rid: str):
+        return migrations.progress(rid).to_dict()
+
+    @app.post("/api/v1/migrations/{rid}/cancel")
+    async def cancel_migration(rid: str):
+        return migrations.cancel(rid).to_dict()
+
+    @app.post("/api/v1/migrations/{rid}/continue")
+    async def continue_migration(rid: str):
+        info = migrations.continue_failed(rid)
+        migration_scheduler.advance(rid)
+        return info.to_dict()
 
     return app

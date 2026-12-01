@@ -63,6 +63,7 @@ from .store import (
     BadRequest,
     Conflict,
     NotFound,
+    QuotaExceeded,
     Store,
     StoreError,
     SWITCH_PREPARING,
@@ -765,6 +766,9 @@ class RecoveryManager:
             with contextlib.suppress(Exception):
                 peer = self._peer_store(m.store_id)
                 peer.clear_recovery_switch(request_id, m.volume_id)
+                # Withdraw any quota admission a failed/withdrawn switch held,
+                # so the capacity returns to the projects immediately.
+                peer.release_reservations(request_id)
         # Drop this process' qualification flocks for the request.
         for peer, _vid, fd in self._held_guards.pop(request_id, []):
             with contextlib.suppress(Exception):
@@ -788,6 +792,20 @@ class RecoveryManager:
 
         prepared: list[dict] = []
         held: list[tuple[Store, str, int]] = []
+
+        def _release_local_guards() -> None:
+            # Return the qualification flocks acquired in this call.  Only run
+            # on a failed prepare: on success the fds are handed to
+            # _held_guards for the flips and must stay locked.  Releasing
+            # explicitly (rather than relying on frame/GC lifetime) matters
+            # when the caller retains the raised exception's traceback, which
+            # would otherwise keep the fds and the cross-process flock alive
+            # and deadlock the next attempt on the same volumes.
+            for peer, _vid, fd in held:
+                with contextlib.suppress(Exception):
+                    peer.release_recovery_guard(fd)
+            held.clear()
+
         try:
             for m in ordered:
                 if m.key() not in point_members:
@@ -861,11 +879,27 @@ class RecoveryManager:
                 )
                 if self._restore_delay:
                     time.sleep(self._restore_delay)
+                # Compute this member's net billing change from the current
+                # head view to the verified restore view.  Snapshot views and
+                # the other members/volumes are irrelevant to the head delta.
+                conn = peer._connect()
+                try:
+                    old_hashes = peer._view_data_hashes(
+                        peer._effective_view(conn, vol.head_root_id)
+                    )
+                    new_hashes = peer._view_data_hashes(
+                        peer._effective_view(conn, staging_root)
+                    )
+                finally:
+                    conn.close()
                 prepared.append(
                     {
                         **m.to_dict(),
                         "root_id": anchor_root,
                         "staging_root": staging_root,
+                        "project": vol.project,
+                        "add_hashes": sorted(new_hashes - old_hashes),
+                        "drop_hashes": sorted(old_hashes - new_hashes),
                     }
                 )
         except Exception:
@@ -875,12 +909,54 @@ class RecoveryManager:
                     peer = self._peer_store(raw["store_id"])
                     self._delete_staging_root(peer, raw["staging_root"])
             self._release_all(request_id, state["members"])
+            _release_local_guards()
             raise
 
-        # All members qualified and verified: durably enter the flip phase.
-        # The guard fds stay held in this process for the flips; on crash the
-        # kernel releases them while the durable switch rows keep members
-        # quiesced for the resuming process.
+        # Quota is judged per store directory and per project on the whole
+        # group's *net* change: sum each member's genuinely-new blocks for a
+        # (store, project) and admit them together.  If any project anywhere
+        # lacks the headroom the whole restore stays failed with no head moved
+        # (the except branch above already handles earlier failures; here a
+        # quota refusal cleans up the same way).
+        admission: dict[tuple[str, str, str], int] = {}
+        block_sizes: dict[tuple[str, str], int] = {}
+        for raw in prepared:
+            key = (raw["store_id"], raw["store_path"], raw["project"])
+            admission[key] = admission.get(key, 0) + len(raw["add_hashes"])
+            conn = self._peer_store(raw["store_id"])._connect()
+            try:
+                bs_row = conn.execute(
+                    "SELECT block_size FROM volumes WHERE id=?",
+                    (raw["volume_id"],),
+                ).fetchone()
+                block_sizes[(raw["store_id"], raw["project"])] = bs_row["block_size"]
+            finally:
+                conn.close()
+        try:
+            for (store_id, _store_path, project), new_blocks in admission.items():
+                peer = self._peer_store(store_id)
+                peer.admit_reservation(
+                    request_id,
+                    project,
+                    "recovery",
+                    new_blocks * block_sizes[(store_id, project)],
+                )
+        except Exception:
+            for raw in prepared:
+                with contextlib.suppress(Exception):
+                    peer = self._peer_store(raw["store_id"])
+                    self._delete_staging_root(peer, raw["staging_root"])
+                    # Withdraw this switch's admission on every touched store.
+                    with contextlib.suppress(Exception):
+                        peer.release_reservations(request_id)
+            self._release_all(request_id, state["members"])
+            _release_local_guards()
+            raise
+
+        # All members qualified, verified and quota-admitted: durably enter the
+        # flip phase.  The guard fds stay held in this process for the flips; on
+        # crash the kernel releases them while the durable switch rows keep
+        # members quiesced for the resuming process.
         self._held_guards[request_id] = held
         state["state"] = RQ_FLIPPING
         state["updated_at"] = time.time()
@@ -950,7 +1026,12 @@ class RecoveryManager:
                     peer.materialize_recovery_root(
                         m.volume_id, anchor_root, staging_root
                     )
-                peer.flip_volume_head(m.volume_id, staging_root)
+                # The request's durable reservation covers this flip's net
+                # growth, so it settles the ledger without an ordinary limit
+                # check that another switch could otherwise be failed by.
+                peer.flip_volume_head(
+                    m.volume_id, staging_root, request_id=request_id
+                )
                 peer.mark_recovery_switch_committed(
                     request_id, m.volume_id
                 )
@@ -964,11 +1045,19 @@ class RecoveryManager:
         state = self.coord.read_request(request_id)
         if state["state"] == RQ_COMPLETED:
             return
+        member_stores: dict[str, Store] = {}
         for raw in state["members"]:
             m = self._member_from_raw(raw)
             with contextlib.suppress(Exception):
                 peer = self._peer_store(m.store_id)
+                member_stores[m.store_id] = peer
                 peer.clear_recovery_switch(request_id, m.volume_id)
+        # Every member flipped (or was already at the restore root): the
+        # admitted headroom is now fully part of ordinary project usage, so the
+        # reservations are withdrawn on every member store.
+        for peer in member_stores.values():
+            with contextlib.suppress(Exception):
+                peer.release_reservations(request_id)
         state["state"] = RQ_COMPLETED
         state["error"] = None
         state["finished_at"] = time.time()

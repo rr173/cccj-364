@@ -11,7 +11,10 @@ O(1) 创建独立可写克隆、按整块 discard 遮蔽父层，以及真正释
 [`docs/MIGRATION.md`](docs/MIGRATION.md)）。此外支持**卷组恢复点**：把分布在至少两个
 存储目录中的一组活跃卷在同一时刻冻结，升级失败时整组原地复原，成员在恢复期间短暂
 静默、其他卷继续服务，且恢复可跨进程崩溃续跑（见
-[`docs/RECOVERY.md`](docs/RECOVERY.md)）。
+[`docs/RECOVERY.md`](docs/RECOVERY.md)）。最后支持**按目录的项目配额**：运维可按存储
+目录设置项目字节上限并查询上限与已用量，建卷指定项目、快照与克隆沿用，配额按不同非零
+内容块计费、同项目内天然去重，并约束在线迁移与整组恢复（见
+[`docs/API.md`](docs/API.md) 与 [`docs/STORAGE_FORMAT.md`](docs/STORAGE_FORMAT.md)）。
 
 ## 为什么能做到这些（核心设计）
 
@@ -63,6 +66,10 @@ blockvault/
     ├── test_migration.py   # 迁移引擎：并发写/清零、取消、冲突、GC 保护、续传
     ├── test_migration_api.py# 迁移 HTTP：真实 uvicorn 双目录、SIGKILL 恢复
     ├── test_recovery_api.py# 恢复 HTTP：真实 uvicorn 多目录、恢复途中 SIGKILL 续跑
+    ├── test_quota_engine.py# 项目配额：台账/去重/快照克隆/清零释放/v1 升级回填
+    ├── test_quota_migration.py# 配额如何改变迁移与整组恢复的结果（引擎级）
+    ├── test_quota_api.py   # 配额 HTTP 接口、413 拒绝、迁移/恢复网关
+    ├── test_quota_multiprocess.py# 多 web 进程竞争额度不超卖、SIGKILL 后用量对应
     └── test_multiprocess.py# 多进程共享目录 + SIGKILL 强杀恢复
 ```
 
@@ -169,6 +176,28 @@ curl -s localhost:8080/api/v1/recovery-requests/rollback-1
 成员在切换窗口短暂返回 `503 + Retry-After`，其他卷继续服务。恢复点仅登记 root 锚点，
 不复制载荷、不扫描逻辑地址空间，其块在覆盖/清零/删快照/GC 后仍可用；删除恢复点后
 GC 才释放仅由它保留的块。详见 [`docs/RECOVERY.md`](docs/RECOVERY.md)。
+
+### 项目配额（按存储目录独立计费）
+
+```bash
+# 为某目录配置项目 alpha 的字节上限（null/省略表示不设限），并查询用量
+curl -s -XPUT localhost:8080/api/v1/projects/alpha \
+    -H 'content-type: application/json' -d '{"quota_bytes":1048576}'
+curl -s localhost:8080/api/v1/projects/alpha
+# {"name":"alpha","quota_bytes":1048576,"used_bytes":65536,"reserved_bytes":0}
+
+# 建卷指定该目录已配置的项目；省略 project 则归入不设限的 default
+curl -s -XPOST localhost:8080/api/v1/volumes -H 'content-type: application/json' \
+    -d '{"name":"vol-a","size":65536,"block_size":4096,"project":"alpha"}'
+```
+
+用量是该目录中所有活跃卷当前内容与仍可用普通快照引用的**不同非零内容块**字节总和：
+卷、快照、克隆共享的块在同一项目内只计一次，在不同项目/目录分别计费；清零遮蔽的旧块、
+仅由恢复点/暂存/在途读保留的块不占额度，最后一个计费引用消失即释放。普通写入超限时整笔
+拒绝（HTTP 413），字节与计费保持原值；达到上限后用量不增长的写入与清零仍可进行。在线
+迁移保留项目归属并由目标目录按自己的额度与实际引用判定接管，卷组恢复按每目录每项目的
+整批净变化判定、任一项目不足则整组保留原状。切换期间受影响项目的改配额/用量请求会收到
+`503 + Retry-After`，其他项目不受影响。
 
 ## 运行测试
 

@@ -23,7 +23,13 @@ from .recovery import (
     RecoveryUnavailable,
     RQ_TERMINAL,
 )
-from .store import BadRequest, Store, StoreError
+from .store import (
+    BadRequest,
+    QuotaExceeded,
+    QuotaUnavailable,
+    Store,
+    StoreError,
+)
 
 MAX_BODY = 64 * 1024 * 1024  # cap a single request body at 64 MiB
 
@@ -32,6 +38,13 @@ class VolumeCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
     size: int = Field(..., gt=0)
     block_size: int = 4096
+    project: Optional[str] = Field(None, min_length=1, max_length=128)
+
+
+class ProjectBody(BaseModel):
+    # null removes the limit (the project stays configured and unlimited);
+    # a non-negative integer sets the byte ceiling.
+    quota_bytes: Optional[int] = Field(None, ge=0)
 
 
 class SnapshotCreate(BaseModel):
@@ -82,6 +95,7 @@ def _volume_dict(v) -> dict:
         "head_root_id": v.head_root_id,
         "created_at": v.created_at,
         "deleted_at": v.deleted_at,
+        "project": v.project,
     }
 
 
@@ -93,6 +107,7 @@ def _snapshot_dict(s) -> dict:
         "state": s.state,
         "created_at": s.created_at,
         "deleted_at": s.deleted_at,
+        "project": s.project,
     }
 
 
@@ -383,6 +398,25 @@ def create_app(
             content={"error": type(exc).__name__, "detail": str(exc)},
         )
 
+    @app.exception_handler(QuotaUnavailable)
+    async def _quota_unavailable_handler(_: Request, exc: QuotaUnavailable):
+        # 503 + Retry-After: the project's limit is briefly frozen while a
+        # migration cutover or group-restore switch holds its reservation.
+        return JSONResponse(
+            status_code=exc.status,
+            content={"error": type(exc).__name__, "detail": str(exc)},
+            headers={"Retry-After": "1"},
+        )
+
+    @app.exception_handler(QuotaExceeded)
+    async def _quota_exceeded_handler(_: Request, exc: QuotaExceeded):
+        # 413: the fully-computed net change would pass the project's limit;
+        # the whole operation was rolled back, bytes and billing unchanged.
+        return JSONResponse(
+            status_code=exc.status,
+            content={"error": type(exc).__name__, "detail": str(exc)},
+        )
+
     @app.exception_handler(RecoveryUnavailable)
     async def _recovery_unavailable_handler(_: Request, exc: RecoveryUnavailable):
         # 503 + Retry-After: the member is inside a restore switch window.
@@ -434,11 +468,31 @@ def create_app(
         return store.verify()
 
     # --------------------------------------------------------------- #
+    # Project quotas (per store directory, independent billing)
+    # --------------------------------------------------------------- #
+    @app.put("/api/v1/projects/{name}")
+    async def set_project_limit(name: str, body: ProjectBody):
+        # Body present (even {}) means "configure/update"; an omitted
+        # quota_bytes removes the limit while keeping the project.
+        return store.set_project_limit(name, body.quota_bytes)
+
+    @app.get("/api/v1/projects")
+    async def list_projects():
+        return store.list_projects()
+
+    @app.get("/api/v1/projects/{name}")
+    async def get_project(name: str):
+        return store.get_project(name)
+
+    # --------------------------------------------------------------- #
     # Volumes
     # --------------------------------------------------------------- #
     @app.post("/api/v1/volumes", status_code=201)
     async def create_volume(body: VolumeCreate):
-        v = store.create_volume(body.name, body.size, body.block_size)
+        project = body.project or "default"
+        v = store.create_volume(
+            body.name, body.size, body.block_size, project=project
+        )
         return _volume_dict(v)
 
     @app.get("/api/v1/volumes")

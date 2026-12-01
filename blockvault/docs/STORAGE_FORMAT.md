@@ -9,7 +9,8 @@
 │   └── xx/
 │       └── <64 位 sha256 hex>     # 不可变块载荷，按哈希前两字节分桶
 ├── tmp/
-│   ├── <rid>-<lba>-<hash>-<uuid> # 写事务的暂存文件，rename 后进入 blocks/
+│   ├── <rid>-staging-<hash>-<uuid> # 写事务的暂存文件，rename 后进入 blocks/
+│   │                                # （按 '-' 切分后第 3 段为哈希，供 tmp 回收识别）
 │   └── migration/                # 在线迁移的暂存文件（独立回收，见 MIGRATION.md）
 ├── trash/
 │   └── <hash>-<uuid>             # GC 摘除、待 unlink 的块
@@ -42,13 +43,14 @@
 
 ```sql
 schema_meta(key, value)
-volumes(id, name, block_size, size, state, head_root_id, created_at, deleted_at)
+volumes(id, name, block_size, size, state, head_root_id, created_at, deleted_at, project)
   -- 活跃卷名唯一（部分唯一索引）；
   -- state = 'active' | 'deleted' | 'migrating' | 'migrated'
   --   migrating: 目标端隐藏的迁移半成品，常规接口不可见
   --   migrated : 源端切换后已迁出的卷，旧地址请求返回 503 + 新位置
-snapshots(id, volume_id, root_id, state, created_at, deleted_at)
-  -- state = 'active' | 'deleted'；root_id 是冻结的版本
+  -- project: 计费项目，随卷终身不变；v1 旧数据回填为不设限的 'default'
+snapshots(id, volume_id, root_id, state, created_at, deleted_at, project)
+  -- state = 'active' | 'deleted'；root_id 是冻结的版本；project 沿用源卷
 roots(id, volume_id, parent_id, created_at)
   -- 版本 DAG 节点；parent_id 指向上一版本，根为共享锚点 '__empty__'
 entries(root_id, lba, state, hash)
@@ -64,8 +66,36 @@ recovery_roots(point_id, volume_id, root_id, created_at)
 recovery_switches(request_id, volume_id, state, created_at, updated_at)
   -- state='preparing'|'committed'；行存在即让该卷在恢复切换窗口对新请求返回 503，
   -- 由持久行（非内存态）承载，故进程被 SIGKILL 后多进程也不会放出半新半旧内容
+projects(name, quota_bytes, created_at, updated_at)
+  -- 项目配额（schema v2）；quota_bytes 为 NULL 表示不设限；'default' 永不设限
+project_usage(project, block_hash, block_size, refcount)
+  -- 每项目的即时计费台账：一行 = 该项目内一个不同非零内容块及其计费引用数。
+  -- 计费视图仅含活跃卷 head 与仍可用的普通快照 root；同项目内共享只增 refcount，
+  -- refcount 归零即删行并立即释放额度，与 GC 是否回收磁盘文件无关。
+quota_reservations(request_id, project, kind, bytes, created_at)
+  -- kind='migration'|'recovery'；一次切换获准的净增量额度。行是持久准入标记：
+  -- 存在期间普通写与上限调整都不能占用该预留，进程崩溃后续跑沿用同一校验结果。
 gc_jobs(id, started_at, finished_at, reaped, detail)
 ```
+
+### 项目计费台账（project_usage）的维护纪律
+
+* **只增量维护，热路径不做全量扫描。** 普通写/discard 只访问变动块的哈希与该项目的
+  台账/预留行：先解析受影响 lba 的旧有效内容，再按 `_head_billing_delta` 计算本 head
+  视图真正停止/开始暴露的哈希（同内容仍在未变动 lba 可读时不计增删），最后在**同一个
+  SQLite 事务**内改台账、做额度校验、翻转 head。超限抛 `QuotaExceeded` 触发回滚，字节与
+  计费同时保持原值。
+* **结构性操作按视图整体结算。** 建快照、删快照、克隆、删卷、迁移发布/迁出、卷组恢复
+  翻转会对相关 root 做一次有效内容（nearest-first）结算，但都只触及该视图与项目台账，
+  不扫描项目下的全部卷/快照，也不扫卷的逻辑地址空间。
+* **恢复点/迁移/租约不进台账。** `recovery_roots` 锚点、`migration_pins`、读/写 `pins`
+  仅参与 GC 可达闭包，保证块文件存活，但不产生计费引用；因此“运维恢复点、暂存或在途读
+  保留的块不占项目额度”。
+* **v1 -> v2 升级**在一个事务内由当前全部计费视图重建整张台账，并把旧卷/快照归入
+  `default` 项目；此后运行期始终增量维护，可由 `verify_project_ledger()` 对账。
+* **切换预留防超卖。** 迁移切换、卷组恢复在任何内容移动前先按目标目录/项目的净增量写入
+  `quota_reservations`；普通写的额度判断把 `used + 其它预留 + 本次新增` 与上限比较，
+  多 web 进程由 SQLite 写事务串行化，故竞争额度不会超卖；切换发布或撤回时删除预留。
 
 连接参数：`journal_mode=WAL`、`synchronous=FULL`、`busy_timeout=30s`、
 `foreign_keys=ON`，应用层显式 `BEGIN IMMEDIATE` / `COMMIT`。

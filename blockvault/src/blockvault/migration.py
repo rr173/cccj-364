@@ -54,6 +54,7 @@ from .store import (
     Conflict,
     BadRequest,
     NotFound,
+    QuotaExceeded,
     Store,
     StoreError,
     fsync_dir,
@@ -457,6 +458,9 @@ class MigrationManager:
                 "volume_name": vol.name,
                 "block_size": vol.block_size,
                 "size": vol.size,
+                # Project ownership travels with the volume: the target bills
+                # the takeover against this project's *target-directory* limit.
+                "project": vol.project,
                 "bytes_total": 0,
                 "bytes_copied": 0,
                 "blocks_total": 0,
@@ -471,12 +475,16 @@ class MigrationManager:
             coord.write(rid, state)
 
             # Hidden target volume with the original id/name/size; regular
-            # APIs never expose it while state='migrating'.
+            # APIs never expose it while state='migrating'.  This is also where
+            # a target directory that has no such configured project refuses
+            # the migration before any payload moves: the source keeps serving
+            # and the job can be retried once the project is configured.
             target.create_hidden_volume(
                 volume_id=vol.id,
                 name=vol.name,
                 size=vol.size,
                 block_size=vol.block_size,
+                project=vol.project,
             )
         finally:
             target.close()
@@ -569,6 +577,7 @@ class MigrationManager:
             target = Store(state["target_store"])
             try:
                 target.clear_migration_pins(request_id)
+                target.release_reservations(request_id)
                 target.delete_hidden_volume(state["volume_id"])
             finally:
                 target.close()
@@ -618,6 +627,14 @@ class MigrationManager:
                 elif state["state"] == ST_CUTOVER:
                     self._cutover(request_id)
                 return self.progress(request_id)
+            except QuotaExceeded as exc:
+                # A target quota refusal is an operational condition, not a
+                # protocol error: record the durable 'failed' job (the source
+                # keeps serving and the target stays without an accessible
+                # copy) and return it so callers poll/resume instead of having
+                # to treat a normal capacity outcome as an exception.
+                self._mark_failed(request_id, exc)
+                return self.progress(request_id)
             except Exception as exc:
                 self._mark_failed(request_id, exc)
                 raise
@@ -631,6 +648,11 @@ class MigrationManager:
         state["error"] = f"{type(exc).__name__}: {exc}"
         state["updated_at"] = time.time()
         coord.write(request_id, state)
+        # A quota refusal before publish never created a reservation (the
+        # admit transaction rolled back); any reservation from a cutover that
+        # failed after admission is withdrawn so the capacity is free again.
+        with contextlib.suppress(Exception):
+            Store(state["target_store"]).release_reservations(request_id)
 
     # ------------------------------------------------------------------ #
     # Bulk / catch-up copy
@@ -837,6 +859,27 @@ class MigrationManager:
             # Publish the final committed state as one self-contained root
             # (no cross-store parent pointers) and make the hidden volume a
             # normal active volume, keeping id/name.
+            #
+            # Project quota is decided on the target against its own limit and
+            # its own actual billing references: only content blocks not
+            # already referenced by the target project need new headroom.  The
+            # decision is a durable reservation, so once admitted neither a
+            # concurrent writer nor a limit change can take the bytes, and a
+            # crash between here and the flip still finds the admission.  A
+            # missing project or insufficient quota fails the cutover while the
+            # source keeps serving; the job stays resumable once capacity frees.
+            project = state.get("project", "default")
+            target_info = target.get_project(project)
+            final_hashes = {
+                h for (st, h) in resolved.values() if st == "data"
+            }
+            already_billed = target._project_hashes(final_hashes, project)
+            net_new_bytes = (
+                len(final_hashes - already_billed) * vol.block_size
+            )
+            target.admit_reservation(
+                request_id, project, "migration", net_new_bytes
+            )
             target.publish_migrated_volume(
                 request_id=request_id,
                 volume_id=vid,
@@ -928,7 +971,17 @@ class MigrationManager:
                         st["new_location"] = st["target_store"]
                         st["updated_at"] = time.time()
                         coord.write(rid, st)
+                        # The target publish already consumed the billing view;
+                        # make sure no cutover reservation survived the crash.
+                        with contextlib.suppress(Exception):
+                            Store(st["target_store"]).release_reservations(rid)
                         fixed += 1
+                # A terminal job must never keep target headroom reserved.
+                if st["state"] in TERMINAL_STATES and os.path.isdir(
+                    st["target_store"]
+                ):
+                    with contextlib.suppress(Exception):
+                        Store(st["target_store"]).release_reservations(rid)
                 # The target directory itself is gone: nothing to resume.
                 if st["state"] in (ST_INIT, ST_COPYING) and not os.path.isdir(
                     st["target_store"]

@@ -48,13 +48,19 @@ import uuid
 from dataclasses import dataclass
 from typing import Iterator, Optional
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ZERO_HASH = hashlib.sha256(b"").hexdigest()  # marker for explicit zero/tombstone blocks
 
 NAME_RE = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 MIN_BLOCK_SIZE = 64
 MAX_BLOCK_SIZE = 1 << 20  # 1 MiB
 MAX_VOLUME_BLOCKS = 1 << 28
+
+# Every volume/snapshot belongs to a billing project.  Volumes and snapshots
+# created before project quotas existed (schema v1) are backfilled into the
+# unlimited default project, which is also the implicit project of every new
+# volume that does not name one.
+DEFAULT_PROJECT = "default"
 
 # Additional volume states used by online migration (see migration.py):
 #   'migrating' - hidden half-finished copy living on the target store; it is
@@ -93,6 +99,19 @@ class BadRequest(StoreError):
     status = 400
 
 
+class QuotaExceeded(StoreError):
+    """A write/restore/migration would push a project past its byte limit."""
+
+    status = 413
+
+
+class QuotaUnavailable(StoreError):
+    """The quota itself is briefly unmodifiable because a cutover holds a
+    reservation on the project; the client should retry (HTTP 503)."""
+
+    status = 503
+
+
 # --------------------------------------------------------------------------- #
 # Value objects
 # --------------------------------------------------------------------------- #
@@ -106,6 +125,7 @@ class VolumeInfo:
     head_root_id: Optional[str]
     created_at: float
     deleted_at: Optional[float]
+    project: str = DEFAULT_PROJECT
 
 
 @dataclass(frozen=True)
@@ -116,6 +136,7 @@ class SnapshotInfo:
     state: str
     created_at: float
     deleted_at: Optional[float]
+    project: str = DEFAULT_PROJECT
 
 
 @dataclass(frozen=True)
@@ -294,7 +315,80 @@ class Store:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (request_id, volume_id)
                 );
+                -- Project quotas (schema v2).  One row per project configured
+                -- in THIS store directory; quota_bytes IS NULL means unlimited.
+                -- The implicit 'default' project is always unlimited.
+                CREATE TABLE IF NOT EXISTS projects (
+                    name TEXT PRIMARY KEY,
+                    quota_bytes INTEGER,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                -- Eager per-project block reference ledger.  A row counts how
+                -- many *billing views* (active volume heads + still-usable
+                -- ordinary snapshot roots) inside this project currently
+                -- expose the content block; distinct blocks are therefore
+                -- charged once even when shared by a volume, its snapshot and
+                -- a clone.  Recovery-point anchors, migration staging, reader
+                -- pins and private history never enter this ledger.
+                CREATE TABLE IF NOT EXISTS project_usage (
+                    project TEXT NOT NULL,
+                    block_hash TEXT NOT NULL,
+                    block_size INTEGER NOT NULL,
+                    refcount INTEGER NOT NULL,
+                    PRIMARY KEY (project, block_hash)
+                );
+                CREATE INDEX IF NOT EXISTS ix_project_usage_hash
+                    ON project_usage(block_hash);
+                -- Capacity admitted for an in-flight migration cutover or
+                -- group-restore switch.  The row is the durable admission
+                -- marker: after it exists, neither concurrent writers nor a
+                -- limit change can consume the reserved headroom, and a crash
+                -- mid-switch still finds the decision recorded.
+                CREATE TABLE IF NOT EXISTS quota_reservations (
+                    request_id TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    kind TEXT NOT NULL,            -- 'migration' | 'recovery'
+                    bytes INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (request_id, project)
+                );
+                CREATE INDEX IF NOT EXISTS ix_quota_reservations_project
+                    ON quota_reservations(project);
                 """
+            )
+            # Schema v2 adds the billing-project column to volumes/snapshots.
+            # SQLite has no ADD COLUMN IF NOT EXISTS, so probe table_info.
+            vol_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(volumes)")
+            }
+            if "project" not in vol_cols:
+                conn.execute(
+                    "ALTER TABLE volumes ADD COLUMN project TEXT"
+                )
+            snap_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(snapshots)")
+            }
+            if "project" not in snap_cols:
+                conn.execute(
+                    "ALTER TABLE snapshots ADD COLUMN project TEXT"
+                )
+            # Existing rows predate projects: they belong to the unlimited
+            # default project until reassigned (volumes keep their project for
+            # life; new volumes opt in at creation time only).
+            conn.execute(
+                "UPDATE volumes SET project=? WHERE project IS NULL",
+                (DEFAULT_PROJECT,),
+            )
+            conn.execute(
+                "UPDATE snapshots SET project=? WHERE project IS NULL",
+                (DEFAULT_PROJECT,),
+            )
+            now = time.time()
+            conn.execute(
+                "INSERT OR IGNORE INTO projects(name, quota_bytes, created_at,"
+                " updated_at) VALUES (?, NULL, ?, ?)",
+                (DEFAULT_PROJECT, now, now),
             )
             row = conn.execute(
                 "SELECT value FROM schema_meta WHERE key='version'"
@@ -302,6 +396,14 @@ class Store:
             if row is None:
                 conn.execute(
                     "INSERT INTO schema_meta(key, value) VALUES ('version', ?)",
+                    (str(SCHEMA_VERSION),),
+                )
+            elif int(row["value"]) == 1:
+                # Rebuild the billing ledger from every current billing view,
+                # then publish the new schema version in the same transaction.
+                self._rebuild_project_usage(conn)
+                conn.execute(
+                    "UPDATE schema_meta SET value=? WHERE key='version'",
                     (str(SCHEMA_VERSION),),
                 )
             elif int(row["value"]) != SCHEMA_VERSION:
@@ -531,6 +633,7 @@ class Store:
                 head_root_id=row["head_root_id"],
                 created_at=row["created_at"],
                 deleted_at=row["deleted_at"],
+                project=row["project"] or DEFAULT_PROJECT,
             )
         finally:
             conn.close()
@@ -552,6 +655,7 @@ class Store:
                     head_root_id=r["head_root_id"],
                     created_at=r["created_at"],
                     deleted_at=r["deleted_at"],
+                    project=r["project"] or DEFAULT_PROJECT,
                 )
                 for r in conn.execute(sql)
             ]
@@ -564,6 +668,7 @@ class Store:
         size: int,
         block_size: int = 4096,
         volume_id: Optional[str] = None,
+        project: str = DEFAULT_PROJECT,
     ) -> VolumeInfo:
         if not NAME_RE.match(name or ""):
             raise BadRequest(
@@ -575,11 +680,17 @@ class Store:
             raise BadRequest(f"block_size must be within [{MIN_BLOCK_SIZE}, {MAX_BLOCK_SIZE}]")
         if size % block_size != 0:
             raise BadRequest("size must be a multiple of block_size")
+        if not NAME_RE.match(project or ""):
+            raise BadRequest(
+                "project name must be 1-128 chars of [A-Za-z0-9_.-],"
+                " starting alphanumeric"
+            )
         vid = volume_id or uuid.uuid4().hex
         now = time.time()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self.assert_project_exists(conn, project)
             exists = conn.execute(
                 "SELECT 1 FROM volumes WHERE name=? AND state='active'", (name,)
             ).fetchone()
@@ -588,8 +699,8 @@ class Store:
                 raise Conflict(f"volume name {name!r} already exists")
             conn.execute(
                 "INSERT INTO volumes(id, name, block_size, size, state, head_root_id,"
-                " created_at) VALUES (?, ?, ?, ?, 'active', NULL, ?)",
-                (vid, name, block_size, size, now),
+                " created_at, project) VALUES (?, ?, ?, ?, 'active', NULL, ?, ?)",
+                (vid, name, block_size, size, now, project),
             )
             conn.commit()
         except Exception:
@@ -619,7 +730,7 @@ class Store:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                self._get_volume_row(conn, vid)
+                row = self._get_volume_row(conn, vid)
                 switch = conn.execute(
                     "SELECT request_id FROM recovery_switches"
                     " WHERE volume_id=? LIMIT 1",
@@ -634,6 +745,15 @@ class Store:
                 # Only the volume itself goes away.  Its snapshots remain usable
                 # (they may still be cloned), and any clones keep their parent
                 # chains reachable through their own roots.
+                # Release exactly this head's billing view; surviving snapshots
+                # of the volume keep their own references, so shared blocks are
+                # only freed when their last billing reference disappears.
+                if row["head_root_id"] is not None:
+                    project = row["project"] or DEFAULT_PROJECT
+                    view = self._effective_view(conn, row["head_root_id"])
+                    self._billing_drop(
+                        conn, project, self._view_data_hashes(view)
+                    )
                 conn.execute(
                     "UPDATE volumes SET state='deleted', deleted_at=?,"
                     " head_root_id=NULL WHERE id=?",
@@ -660,10 +780,19 @@ class Store:
                 row = self._get_volume_row(conn, vid)
                 sid = snapshot_id or uuid.uuid4().hex
                 root_id = row["head_root_id"] or "__empty__"
+                project = row["project"] or DEFAULT_PROJECT
                 conn.execute(
-                    "INSERT INTO snapshots(id, volume_id, root_id, state, created_at)"
-                    " VALUES (?, ?, ?, 'active', ?)",
-                    (sid, vid, root_id, time.time()),
+                    "INSERT INTO snapshots(id, volume_id, root_id, state, created_at,"
+                    " project) VALUES (?, ?, ?, 'active', ?, ?)",
+                    (sid, vid, root_id, time.time(), project),
+                )
+                # The frozen root becomes a new billing view in the same
+                # project.  Blocks the live head already references only gain a
+                # refcount (no extra bytes); snapshot creation therefore never
+                # grows the project's byte usage and needs no quota check.
+                view = self._effective_view(conn, root_id)
+                self._billing_add(
+                    conn, project, self._view_data_hashes(view), row["block_size"]
                 )
                 conn.commit()
                 snap = conn.execute(
@@ -676,6 +805,7 @@ class Store:
                 state=snap["state"],
                 created_at=snap["created_at"],
                 deleted_at=snap["deleted_at"],
+                project=snap["project"] or DEFAULT_PROJECT,
             )
         finally:
             conn.close()
@@ -695,6 +825,7 @@ class Store:
                 state=row["state"],
                 created_at=row["created_at"],
                 deleted_at=row["deleted_at"],
+                project=row["project"] or DEFAULT_PROJECT,
             )
         finally:
             conn.close()
@@ -720,6 +851,7 @@ class Store:
                     state=r["state"],
                     created_at=r["created_at"],
                     deleted_at=r["deleted_at"],
+                    project=r["project"] or DEFAULT_PROJECT,
                 )
                 for r in rows
             ]
@@ -737,8 +869,15 @@ class Store:
                 raise NotFound(f"snapshot {sid!r} does not exist")
             if row["state"] != "active":
                 raise NotFound(f"snapshot {sid!r} has been deleted")
-            # Clones keep working: their roots reference the snapshot root via
+            # Drop this snapshot's billing view.  Clones keep working and keep
+            # their own billing: their roots reference the snapshot root via
             # their own parent chains, which GC keeps reachable.
+            view = self._effective_view(conn, row["root_id"])
+            self._billing_drop(
+                conn,
+                row["project"] or DEFAULT_PROJECT,
+                self._view_data_hashes(view),
+            )
             conn.execute(
                 "UPDATE snapshots SET state='deleted', deleted_at=? WHERE id=?",
                 (time.time(), sid),
@@ -776,6 +915,7 @@ class Store:
                 raise Conflict(f"volume name {name!r} already exists")
             cid = clone_id or uuid.uuid4().hex
             now = time.time()
+            project = snap["project"] or parent_vol["project"] or DEFAULT_PROJECT
             # New empty root whose parent is the frozen snapshot root:
             # clone starts byte-identical to the snapshot, payload not copied.
             conn.execute(
@@ -785,7 +925,7 @@ class Store:
             )
             conn.execute(
                 "INSERT INTO volumes(id, name, block_size, size, state, head_root_id,"
-                " created_at) VALUES (?, ?, ?, ?, 'active', ?, ?)",
+                " created_at, project) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
                 (
                     cid,
                     name,
@@ -793,7 +933,18 @@ class Store:
                     parent_vol["size"],
                     cid,
                     now,
+                    project,
                 ),
+            )
+            # The clone's head is initially byte-identical to its parent
+            # snapshot, so every block it exposes already has a billing
+            # reference in the project: adding the head view only raises
+            # refcounts and never the byte usage.  The clone inherits the
+            # snapshot's project for its whole lifetime.
+            view = self._effective_view(conn, cid)
+            self._billing_add(
+                conn, project, self._view_data_hashes(view),
+                parent_vol["block_size"],
             )
             conn.commit()
             return self.get_volume(cid)
@@ -833,8 +984,468 @@ class Store:
         return result
 
     # ------------------------------------------------------------------ #
+    # Project quotas and the per-project billing ledger
+    # ------------------------------------------------------------------ #
+    #
+    # Billing model
+    # -------------
+    # A project is billed for the distinct non-zero content blocks that the
+    # *billing views* in this store directory can currently read:
+    #   * every active volume's current head;
+    #   * every still-usable ordinary snapshot's frozen root.
+    # The same content block is charged once per project no matter how many
+    # views share it (the ledger keeps a refcount), and charged independently in
+    # every project/directory that references it.  Explicit zero tombstones,
+    # implicit zeros, private CoW history, recovery-point anchors, migration
+    # staging, reader pins and in-flight blocks never enter the ledger, so the
+    # last billing reference disappearing releases the quota immediately -
+    # disk reclamation by GC is irrelevant to billing.
+    def _effective_view(
+        self, conn: sqlite3.Connection, root_id: Optional[str]
+    ) -> dict[int, tuple[str, str]]:
+        """Nearest-first effective (lba -> (state, hash)) map of a whole root.
+
+        Mirrors read resolution: the first definition of an lba along the
+        parent chain wins, so blocks masked by a nearer zero/data entry are not
+        counted.  Used only by structural operations (snapshot create/delete,
+        clone, volume delete, migration publish, group-restore flips and the
+        one-time ledger rebuild) - never by the ordinary write/discard hot
+        path, which settles only the blocks it actually changes.
+        """
+        effective: dict[int, tuple[str, str]] = {}
+        cur = root_id
+        while cur:
+            for r in conn.execute(
+                "SELECT lba, state, hash FROM entries WHERE root_id=?", (cur,)
+            ):
+                if r["lba"] not in effective:
+                    effective[r["lba"]] = (r["state"], r["hash"])
+            if cur == "__empty__":
+                break
+            prow = conn.execute(
+                "SELECT parent_id FROM roots WHERE id=?", (cur,)
+            ).fetchone()
+            cur = prow["parent_id"] if prow is not None else None
+        return effective
+
+    @staticmethod
+    def _view_data_hashes(view: dict[int, tuple[str, str]]) -> set[str]:
+        return {h for (st, h) in view.values() if st == "data" and h}
+
+    def _billing_add(
+        self,
+        conn: sqlite3.Connection,
+        project: str,
+        hashes: set[str],
+        block_size: int,
+    ) -> None:
+        """Register one more billing view reference per content block."""
+        for h in hashes:
+            conn.execute(
+                "INSERT INTO project_usage(project, block_hash, block_size,"
+                " refcount) VALUES (?, ?, ?, 1)"
+                " ON CONFLICT(project, block_hash) DO UPDATE SET"
+                " refcount = project_usage.refcount + 1",
+                (project, h, block_size),
+            )
+
+    def _billing_drop(
+        self, conn: sqlite3.Connection, project: str, hashes: set[str]
+    ) -> None:
+        """Release one billing view reference per content block; a block that
+        loses its last reference leaves the ledger at once, freeing quota."""
+        for h in hashes:
+            conn.execute(
+                "UPDATE project_usage SET refcount = refcount - 1"
+                " WHERE project=? AND block_hash=?",
+                (project, h),
+            )
+            conn.execute(
+                "DELETE FROM project_usage WHERE project=? AND block_hash=?"
+                " AND refcount <= 0",
+                (project, h),
+            )
+
+    def _project_used_bytes(
+        self, conn: sqlite3.Connection, project: str
+    ) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(block_size), 0) AS b FROM project_usage"
+            " WHERE project=?",
+            (project,),
+        ).fetchone()
+        return int(row["b"])
+
+    def _project_reserved_bytes(
+        self, conn: sqlite3.Connection, project: str
+    ) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(bytes), 0) AS b FROM quota_reservations"
+            " WHERE project=?",
+            (project,),
+        ).fetchone()
+        return int(row["b"])
+
+    def _project_hashes(
+        self, hashes: set[str], project: str
+    ) -> set[str]:
+        """Subset of ``hashes`` already carrying a billing reference in
+        ``project`` on this store (hash-indexed lookup only)."""
+        if not hashes:
+            return set()
+        conn = self._connect()
+        try:
+            marks = ",".join("?" for _ in hashes)
+            rows = conn.execute(
+                f"SELECT block_hash FROM project_usage WHERE project=?"
+                f" AND block_hash IN ({marks})",
+                (project, *hashes),
+            ).fetchall()
+            return {r["block_hash"] for r in rows}
+        finally:
+            conn.close()
+
+    def _check_headroom(
+        self,
+        conn: sqlite3.Connection,
+        project: str,
+        add_hashes: set[str],
+        block_size: int,
+    ) -> None:
+        """Reject (413) if admitting these *new* blocks would pass the limit.
+
+        Only the to-be-added blocks and this project's ledger/reservation rows
+        are touched; no volume, snapshot or logical address space is scanned.
+        Blocks already referenced by the project grow the usage by zero.
+        """
+        prow = conn.execute(
+            "SELECT quota_bytes FROM projects WHERE name=?", (project,)
+        ).fetchone()
+        if prow is None or prow["quota_bytes"] is None:
+            return  # unlimited (default project, or no explicit limit)
+        growth = 0
+        if add_hashes:
+            marks = ",".join("?" for _ in add_hashes)
+            row = conn.execute(
+                f"SELECT COUNT(*) c FROM project_usage WHERE project=?"
+                f" AND block_hash IN ({marks})",
+                (project, *add_hashes),
+            ).fetchone()
+            growth = (len(add_hashes) - int(row["c"])) * block_size
+        if growth <= 0:
+            return
+        used = self._project_used_bytes(conn, project)
+        reserved = self._project_reserved_bytes(conn, project)
+        limit = int(prow["quota_bytes"])
+        if used + reserved + growth > limit:
+            raise QuotaExceeded(
+                f"project {project!r} quota {limit} bytes would be exceeded:"
+                f" used={used} reserved={reserved} additional={growth}"
+            )
+
+    def _rebuild_project_usage(self, conn: sqlite3.Connection) -> None:
+        """Reconstruct the whole ledger from current billing views.
+
+        Runs once, inside the v1 -> v2 schema upgrade transaction.  Ordinary
+        operation keeps the ledger incrementally, so no hot path ever scans.
+        """
+        conn.execute("DELETE FROM project_usage")
+        views = []
+        for r in conn.execute(
+            "SELECT id, project, block_size, head_root_id FROM volumes"
+            " WHERE state='active' AND head_root_id IS NOT NULL"
+        ):
+            views.append((r["project"], r["block_size"], r["head_root_id"]))
+        for r in conn.execute(
+            "SELECT s.root_id, s.project, v.block_size FROM snapshots s"
+            " JOIN volumes v ON v.id = s.volume_id"
+            " WHERE s.state='active'"
+        ):
+            views.append((r["project"], r["block_size"], r["root_id"]))
+        for project, block_size, root_id in views:
+            hashes = self._view_data_hashes(self._effective_view(conn, root_id))
+            self._billing_add(conn, project, hashes, block_size)
+
+    # -- project configuration / introspection (public API) -------------- #
+    def set_project_limit(
+        self, name: str, quota_bytes: Optional[int]
+    ) -> dict:
+        """Create a project or change its byte limit (None = unlimited).
+
+        The limit can never be lowered below the current usage; while a
+        cutover/restore holds a reservation on the project the limit is briefly
+        unmodifiable (503, retry) so an admitted switch can never be starved.
+        """
+        if not NAME_RE.match(name or ""):
+            raise BadRequest(
+                "project name must be 1-128 chars of [A-Za-z0-9_.-],"
+                " starting alphanumeric"
+            )
+        if quota_bytes is not None and (
+            not isinstance(quota_bytes, int)
+            or isinstance(quota_bytes, bool)
+            or quota_bytes < 0
+        ):
+            raise BadRequest("quota_bytes must be a non-negative integer or null")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            reserved = self._project_reserved_bytes(conn, name)
+            if reserved:
+                conn.rollback()
+                raise QuotaUnavailable(
+                    f"project {name!r} is inside a migration/restore switch"
+                    f" ({reserved} bytes reserved); retry shortly"
+                )
+            now = time.time()
+            existing = conn.execute(
+                "SELECT quota_bytes FROM projects WHERE name=?", (name,)
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO projects(name, quota_bytes, created_at,"
+                    " updated_at) VALUES (?, ?, ?, ?)",
+                    (name, quota_bytes, now, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE projects SET quota_bytes=?, updated_at=?"
+                    " WHERE name=?",
+                    (quota_bytes, now, name),
+                )
+            if quota_bytes is not None:
+                used = self._project_used_bytes(conn, name)
+                if quota_bytes < used:
+                    conn.rollback()
+                    raise Conflict(
+                        f"cannot set quota for project {name!r} to"
+                        f" {quota_bytes} bytes: current usage is {used} bytes"
+                    )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return self.get_project(name)
+
+    def get_project(self, name: str) -> dict:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT name, quota_bytes FROM projects WHERE name=?", (name,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(f"project {name!r} is not configured on this store")
+            return {
+                "name": row["name"],
+                "quota_bytes": row["quota_bytes"],
+                "used_bytes": self._project_used_bytes(conn, name),
+                "reserved_bytes": self._project_reserved_bytes(conn, name),
+            }
+        finally:
+            conn.close()
+
+    def list_projects(self) -> list[dict]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT name FROM projects ORDER BY name"
+            ).fetchall()
+            return [
+                self.get_project(r["name"]) for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def assert_project_exists(self, conn: sqlite3.Connection, name: str) -> None:
+        row = conn.execute(
+            "SELECT 1 FROM projects WHERE name=?", (name,)
+        ).fetchone()
+        if row is None:
+            raise BadRequest(
+                f"project {name!r} is not configured on this store; set a"
+                " quota for it first or omit the project to use the unlimited"
+                f" {DEFAULT_PROJECT!r} project"
+            )
+
+    # -- durable switch reservations (migration cutover / group restore) - #
+    def admit_reservation(
+        self,
+        request_id: str,
+        project: str,
+        kind: str,
+        bytes_delta: int,
+    ) -> None:
+        """Durably admit the net byte growth a switch will need.
+
+        Idempotent per (request_id, project).  A positive delta beyond the
+        remaining headroom raises QuotaExceeded *before* any content moves, so
+        the source volume / every group member keeps serving its original
+        bytes and the operation can be retried once capacity frees up.  The
+        row then pins the headroom until the switch publishes or withdraws.
+        """
+        if kind not in ("migration", "recovery"):
+            raise BadRequest("reservation kind must be 'migration' or 'recovery'")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            already = conn.execute(
+                "SELECT 1 FROM quota_reservations WHERE request_id=?"
+                " AND project=?",
+                (request_id, project),
+            ).fetchone()
+            if already is not None:
+                conn.commit()
+                return
+            self.assert_project_exists(conn, project)
+            if bytes_delta > 0:
+                prow = conn.execute(
+                    "SELECT quota_bytes FROM projects WHERE name=?", (project,)
+                ).fetchone()
+                if prow["quota_bytes"] is not None:
+                    used = self._project_used_bytes(conn, project)
+                    reserved = self._project_reserved_bytes(conn, project)
+                    limit = int(prow["quota_bytes"])
+                    if used + reserved + bytes_delta > limit:
+                        conn.rollback()
+                        raise QuotaExceeded(
+                            f"project {project!r} cannot admit {bytes_delta}"
+                            f" bytes for {kind} {request_id!r}: used={used}"
+                            f" reserved={reserved} limit={limit}"
+                        )
+                conn.execute(
+                    "INSERT INTO quota_reservations(request_id, project, kind,"
+                    " bytes, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (request_id, project, kind, bytes_delta, time.time()),
+                )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def release_reservations(self, request_id: str) -> None:
+        """Withdraw every reservation of one switch (finalize or rollback)."""
+        conn = self._connect()
+        try:
+            conn.execute(
+                "DELETE FROM quota_reservations WHERE request_id=?",
+                (request_id,),
+            )
+        finally:
+            conn.close()
+
+    def verify_project_ledger(self) -> dict:
+        """Test/diagnostic helper: recompute expected billing from the current
+        views and compare it with the maintained ledger."""
+        conn = self._connect()
+        try:
+            expected: dict[str, dict[str, int]] = {}
+            sizes: dict[tuple[str, str], int] = {}
+            views = []
+            for r in conn.execute(
+                "SELECT project, block_size, head_root_id FROM volumes"
+                " WHERE state='active' AND head_root_id IS NOT NULL"
+            ):
+                views.append((r["project"], r["block_size"], r["head_root_id"]))
+            for r in conn.execute(
+                "SELECT s.project, v.block_size, s.root_id FROM snapshots s"
+                " JOIN volumes v ON v.id = s.volume_id"
+                " WHERE s.state='active'"
+            ):
+                views.append((r["project"], r["block_size"], r["root_id"]))
+            for project, block_size, root_id in views:
+                for h in self._view_data_hashes(
+                    self._effective_view(conn, root_id)
+                ):
+                    expected.setdefault(project, {})
+                    expected[project][h] = expected[project].get(h, 0) + 1
+                    sizes[(project, h)] = block_size
+            actual = {
+                (r["project"], r["block_hash"]): (r["refcount"], r["block_size"])
+                for r in conn.execute(
+                    "SELECT project, block_hash, refcount, block_size"
+                    " FROM project_usage"
+                )
+            }
+            exp_flat = {
+                (p, h): (rc, sizes[(p, h)])
+                for p, hs in expected.items()
+                for h, rc in hs.items()
+            }
+            ok = exp_flat == actual
+            return {
+                "ok": ok,
+                "expected_views": len(views),
+                "expected_rows": len(exp_flat),
+                "actual_rows": len(actual),
+            }
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ #
     # Reads
     # ------------------------------------------------------------------ #
+    def _head_still_exposes(
+        self,
+        conn: sqlite3.Connection,
+        head_root_id: Optional[str],
+        block_hash: str,
+        exclude_lbas: set[int],
+    ) -> bool:
+        """
+        True iff ``head_root_id`` still effectively reads ``block_hash`` at an
+        lba outside ``exclude_lbas`` (the blocks a pending write changes).
+
+        Only rows indexed by the content hash (``ix_entries_hash``) and the
+        parent chain of the one changed head are touched; the volume's logical
+        address space and the other volumes/snapshots are never scanned.  This
+        is what lets the write path settle billing per changed block even when
+        the same content block is mapped at several lbas of the same view.
+        """
+        rows = conn.execute(
+            "SELECT lba FROM entries WHERE hash=? AND state='data'",
+            (block_hash,),
+        ).fetchall()
+        candidate_lbas = [r["lba"] for r in rows if r["lba"] not in exclude_lbas]
+        if not candidate_lbas:
+            return False
+        resolved = self._resolve_entries(conn, head_root_id, candidate_lbas)
+        return any(
+            st == "data" and h == block_hash for st, h in resolved.values()
+        )
+
+    def _head_billing_delta(
+        self,
+        conn: sqlite3.Connection,
+        head_root_id: Optional[str],
+        changed_lbas: set[int],
+        old_hashes: set[str],
+        new_hashes: set[str],
+    ) -> tuple[set[str], set[str]]:
+        """
+        Compute (hashes this head view stops exposing, hashes it starts
+        exposing) for one write/discard, honouring content shared with
+        unchanged lbas of the same view.
+        """
+        drops: set[str] = set()
+        for h in old_hashes - new_hashes:
+            if not self._head_still_exposes(
+                conn, head_root_id, h, changed_lbas
+            ):
+                drops.add(h)
+        adds: set[str] = set()
+        for h in new_hashes - old_hashes:
+            if not self._head_still_exposes(
+                conn, head_root_id, h, changed_lbas
+            ):
+                adds.add(h)
+        return drops, adds
+
     def _check_range(self, vol: VolumeInfo, offset: int, length: int) -> None:
         if offset < 0 or length < 0:
             raise BadRequest("offset and length must be non-negative")
@@ -963,6 +1574,7 @@ class Store:
                 conn.execute("BEGIN IMMEDIATE")
                 row = self._get_volume_row(conn, vid)
                 head = row["head_root_id"]
+                project = row["project"] or DEFAULT_PROJECT
                 old = self._resolve_entries(conn, head, lbas)
                 # Read old payloads needed for partial-block overwrites.
                 old_payload: dict[int, bytes] = {}
@@ -976,8 +1588,10 @@ class Store:
                                 old_payload[lba] = payload
                     self._unpin_blocks(conn, rid, needed)
 
-                # Build new block contents.
+                # Build new block contents (in memory; nothing is billed or
+                # durably referenced yet).
                 new_entries: list[tuple[int, str, str]] = []
+                new_payloads: dict[str, bytes] = {}
                 for lba in lbas:
                     block_start = lba * bs
                     buf = bytearray(old_payload.get(lba, b"\x00" * bs))
@@ -990,6 +1604,24 @@ class Store:
                         new_entries.append((lba, "zero", ""))
                         continue
                     h = hashlib.sha256(payload).hexdigest()
+                    new_entries.append((lba, "data", h))
+                    new_payloads[h] = payload
+
+                # Quota settlement touches only the changed blocks' hashes and
+                # this project's ledger/reservation rows - never the other
+                # volumes, snapshots or the logical address space.  The whole
+                # write is judged on its fully-computed net effect: a
+                # QuotaExceeded rolls the transaction back, so bytes and
+                # billing both stay exactly as they were.
+                old_hashes = {h for (st, h) in old.values() if st == "data"}
+                new_hashes = set(new_payloads)
+                drops, adds = self._head_billing_delta(
+                    conn, head, set(lbas), old_hashes, new_hashes
+                )
+                self._billing_drop(conn, project, drops)
+                self._check_headroom(conn, project, adds, bs)
+                # Admitted: stage only the blocks not already on disk.
+                for h, payload in new_payloads.items():
                     target = self.block_path(h)
                     if not os.path.exists(target):
                         # Pin first: GC must not reap a staged file before the
@@ -998,7 +1630,7 @@ class Store:
                         staged_hashes.append(h)
                         tmp_path = os.path.join(
                             self.tmp_dir,
-                            f"{rid}-{lba}-{h}-{uuid.uuid4().hex}",
+                            f"{rid}-staging-{h}-{uuid.uuid4().hex}",
                         )
                         fd = os.open(
                             tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
@@ -1011,7 +1643,7 @@ class Store:
                         os.makedirs(os.path.dirname(target), exist_ok=True)
                         os.rename(tmp_path, target)
                         fsync_dir(os.path.dirname(target))
-                    new_entries.append((lba, "data", h))
+                self._billing_add(conn, project, adds, bs)
 
                 # Single metadata transaction: new root version + entries +
                 # head flip.  Commit makes the whole write visible atomically.
@@ -1036,9 +1668,10 @@ class Store:
                 return length
             except Exception:
                 conn.rollback()
-                # Rollback also removes the pin rows. Staged payload files
-                # stay on disk as unreferenced garbage, reaped by GC or by
-                # startup reconciliation (the write lease is dead on crash).
+                # Rollback also removes the pin rows and every ledger change.
+                # Staged payload files stay on disk as unreferenced garbage,
+                # reaped by GC or by startup reconciliation (the write lease is
+                # dead on crash); they were never billed.
                 raise
             finally:
                 conn.close()
@@ -1065,6 +1698,18 @@ class Store:
                 conn.execute("BEGIN IMMEDIATE")
                 row = self._get_volume_row(conn, vid)
                 head = row["head_root_id"]
+                project = row["project"] or DEFAULT_PROJECT
+                # Zeroing can only free billing: release the data blocks the
+                # masked lbas were effectively reading unless the same content
+                # stays visible at an unchanged lba of this head.  A discard
+                # never grows usage, so it is admitted even at/over the limit.
+                old = self._resolve_entries(conn, head, lbas)
+                old_hashes = {h for (st, h) in old.values() if st == "data"}
+                if old_hashes:
+                    drops, _adds = self._head_billing_delta(
+                        conn, head, set(lbas), old_hashes, set()
+                    )
+                    self._billing_drop(conn, project, drops)
                 new_root = uuid.uuid4().hex
                 conn.execute(
                     "INSERT INTO roots(id, volume_id, parent_id, created_at)"
@@ -1619,16 +2264,29 @@ class Store:
     # Online migration support (driven by blockvault.migration)
     # ------------------------------------------------------------------ #
     def create_hidden_volume(
-        self, volume_id: str, name: str, size: int, block_size: int
+        self,
+        volume_id: str,
+        name: str,
+        size: int,
+        block_size: int,
+        project: str = DEFAULT_PROJECT,
     ) -> None:
-        """Create the target-side, API-invisible 'migrating' volume row."""
+        """Create the target-side, API-invisible 'migrating' volume row.
+
+        The hidden copy keeps the source volume's project so the cutover is
+        admitted against that project's quota in the target directory.  A
+        hidden volume has no head and therefore no billing of its own until
+        cutover publishes it.
+        """
         now = time.time()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            self.assert_project_exists(conn, project)
             conn.execute(
                 "INSERT INTO volumes(id, name, block_size, size, state,"
-                " head_root_id, created_at) VALUES (?, ?, ?, ?, ?, NULL, ?)",
+                " head_root_id, created_at, project) VALUES (?, ?, ?, ?, ?,"
+                " NULL, ?, ?)",
                 (
                     volume_id,
                     name,
@@ -1636,6 +2294,7 @@ class Store:
                     size,
                     VOL_STATE_MIGRATING,
                     now,
+                    project,
                 ),
             )
             conn.commit()
@@ -1808,7 +2467,7 @@ class Store:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT state FROM volumes WHERE id=?", (volume_id,)
+                "SELECT * FROM volumes WHERE id=?", (volume_id,)
             ).fetchone()
             if row is None:
                 raise NotFound(
@@ -1816,21 +2475,35 @@ class Store:
                 )
             if row["state"] == VOL_STATE_ACTIVE:
                 # Idempotent retry of an already-finished cutover: do not
-                # overwrite anything written after the takeover.
-                conn.rollback()
+                # overwrite anything written after the takeover.  A crash could
+                # have left this request's target reservation in place between
+                # the publish commit and its cleanup, so withdraw it now.
+                conn.execute(
+                    "DELETE FROM quota_reservations WHERE request_id=?",
+                    (request_id,),
+                )
+                conn.commit()
                 return
             if row["state"] != VOL_STATE_MIGRATING:
                 conn.rollback()
                 raise Conflict(
                     f"volume {volume_id!r} in unexpected state {row['state']!r}"
                 )
+            project = (
+                row["project"]
+                if "project" in row.keys() and row["project"]
+                else DEFAULT_PROJECT
+            )
             # Every data hash must be locally present and valid before the
             # metadata can reference it (same ordering rule as local writes).
+            data_hashes = set()
             for lba, state, h in entries:
-                if state == "data" and not self.block_present_and_valid(h):
-                    raise BadRequest(
-                        f"block {h} for lba {lba} missing at publish"
-                    )
+                if state == "data":
+                    data_hashes.add(h)
+                    if not self.block_present_and_valid(h):
+                        raise BadRequest(
+                            f"block {h} for lba {lba} missing at publish"
+                        )
             new_root = uuid.uuid4().hex
             conn.execute(
                 "INSERT INTO roots(id, volume_id, parent_id, created_at)"
@@ -1845,6 +2518,34 @@ class Store:
             conn.execute(
                 "UPDATE volumes SET state='active', head_root_id=? WHERE id=?",
                 (new_root, volume_id),
+            )
+            # The takeover becomes a real billing view in the target project.
+            # Blocks deduped against existing target views only gain a
+            # refcount (zero extra bytes); genuinely new blocks were admitted
+            # up front by the cutover reservation, which is consumed here so
+            # other switches/writers cannot have stolen the headroom.
+            self._billing_add(conn, project, data_hashes, block_size)
+            prow = conn.execute(
+                "SELECT quota_bytes FROM projects WHERE name=?", (project,)
+            ).fetchone()
+            if prow is not None and prow["quota_bytes"] is not None:
+                used = self._project_used_bytes(conn, project)
+                other_reserved = conn.execute(
+                    "SELECT COALESCE(SUM(bytes), 0) AS b FROM quota_reservations"
+                    " WHERE project=? AND request_id<>?",
+                    (project, request_id),
+                ).fetchone()["b"]
+                if used + int(other_reserved) > int(prow["quota_bytes"]):
+                    # Defensive: admission was durable before any content moved,
+                    # so this should be unreachable unless the ledger was
+                    # hand-edited.  Withdraw safely instead of overcommitting.
+                    raise QuotaExceeded(
+                        f"publishing migration {request_id!r} would exceed"
+                        f" project {project!r} quota"
+                    )
+            conn.execute(
+                "DELETE FROM quota_reservations WHERE request_id=? AND project=?",
+                (request_id, project),
             )
             # The pins have served their purpose: the entries now anchor the
             # blocks through normal reachability.
@@ -1865,7 +2566,7 @@ class Store:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT state FROM volumes WHERE id=?", (volume_id,)
+                "SELECT * FROM volumes WHERE id=?", (volume_id,)
             ).fetchone()
             if row is None:
                 raise NotFound(f"volume {volume_id!r} does not exist")
@@ -1877,6 +2578,16 @@ class Store:
                 raise Conflict(
                     f"volume {volume_id!r} cannot migrate from state "
                     f"{row['state']!r}"
+                )
+            # The source stops billing this head view.  Its surviving snapshots
+            # keep their own references, so blocks they still expose stay
+            # charged in the same project and directory.  The migration's
+            # source-side reservation (if any) is withdrawn with the handover.
+            if row["head_root_id"] is not None:
+                project = row["project"] or DEFAULT_PROJECT
+                view = self._effective_view(conn, row["head_root_id"])
+                self._billing_drop(
+                    conn, project, self._view_data_hashes(view)
                 )
             conn.execute(
                 "UPDATE volumes SET state=?, deleted_at=?, head_root_id=NULL"
@@ -2167,17 +2878,56 @@ class Store:
         finally:
             conn.close()
 
-    def flip_volume_head(self, volume_id: str, new_root_id: str) -> None:
+    def flip_volume_head(
+        self,
+        volume_id: str,
+        new_root_id: str,
+        request_id: Optional[str] = None,
+    ) -> None:
         """Atomically point an active volume at the materialized restore root.
 
         Volume id, name, capacity, snapshots and every other volume are
         untouched; only the head pointer moves, so subsequent reads resolve
         exactly the recovery point's committed bytes (sparse and zeroed blocks
-        included)."""
+        included).
+
+        The billing ledger is settled for the net change of this one head in
+        the volume's project.  When ``request_id`` names the group-restore
+        switch, its durable reservation (admitted up front for the whole group's
+        net change) covers this flip, and ordinary limit checks cannot reject a
+        switch that was already qualified; without a request id the strict
+        current-limit rule applies.
+        """
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            self._get_volume_row(conn, volume_id)
+            row = self._get_volume_row(conn, volume_id)
+            # Idempotent retry: a head already at the restore root means this
+            # flip (and its billing settlement) already committed, so do not
+            # touch the ledger a second time.
+            if row["head_root_id"] == new_root_id:
+                conn.commit()
+                return
+            project = row["project"] or DEFAULT_PROJECT
+            old_view = self._effective_view(conn, row["head_root_id"])
+            new_view = self._effective_view(conn, new_root_id)
+            old_hashes = self._view_data_hashes(old_view)
+            new_hashes = self._view_data_hashes(new_view)
+            self._billing_drop(conn, project, old_hashes - new_hashes)
+            if request_id is not None:
+                # Reservation-guaranteed path: the group was admitted before
+                # any head moved.  Only blocks genuinely new to the project are
+                # charged; refcounts cover everything already referenced.
+                self._billing_add(
+                    conn, project, new_hashes - old_hashes, row["block_size"]
+                )
+            else:
+                self._check_headroom(
+                    conn, project, new_hashes - old_hashes, row["block_size"]
+                )
+                self._billing_add(
+                    conn, project, new_hashes - old_hashes, row["block_size"]
+                )
             conn.execute(
                 "UPDATE volumes SET head_root_id=? WHERE id=?",
                 (new_root_id, volume_id),

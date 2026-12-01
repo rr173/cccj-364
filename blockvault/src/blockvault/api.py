@@ -18,6 +18,11 @@ from .migration import (
     ST_COMPLETED,
     TERMINAL_STATES,
 )
+from .recovery import (
+    RecoveryManager,
+    RecoveryUnavailable,
+    RQ_TERMINAL,
+)
 from .store import BadRequest, Store, StoreError
 
 MAX_BODY = 64 * 1024 * 1024  # cap a single request body at 64 MiB
@@ -50,6 +55,20 @@ class DiscardBody(BaseModel):
 class MigrationStart(BaseModel):
     volume_id: str = Field(..., min_length=1, max_length=128)
     target_store: str = Field(..., min_length=1, max_length=4096)
+    request_id: Optional[str] = Field(None, min_length=1, max_length=128)
+
+
+class RecoveryMember(BaseModel):
+    store_id: str = Field(..., min_length=1, max_length=128)
+    volume_id: str = Field(..., min_length=1, max_length=128)
+
+
+class RecoveryPointCreate(BaseModel):
+    members: list[RecoveryMember] = Field(..., min_length=1)
+    point_id: Optional[str] = Field(None, min_length=1, max_length=128)
+
+
+class RecoveryRestoreStart(BaseModel):
     request_id: Optional[str] = Field(None, min_length=1, max_length=128)
 
 
@@ -217,42 +236,163 @@ class MigrationScheduler:
         self._stop.set()
 
 
+class RecoveryScheduler:
+    """Drives in-flight group restore requests in background threads.
+
+    Every web worker may run one; the per-request flock in the engine makes a
+    losing worker a no-op.  After a SIGKILL the durable request descriptors and
+    per-member switch rows still describe the restore, so a restarted process
+    resumes it on the next tick — no in-memory bookkeeping is required.
+    """
+
+    def __init__(
+        self,
+        recovery: RecoveryManager,
+        interval: float,
+        run_async: bool = True,
+    ) -> None:
+        self.recovery = recovery
+        self.interval = interval
+        self.run_async = run_async
+        self._stop = threading.Event()
+        self._guard = threading.Lock()
+        self._threads: dict[str, threading.Thread] = {}
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None or self.interval <= 0:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="blockvault-recovery", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        self._stop.wait(min(self.interval, 1.0))
+        while not self._stop.is_set():
+            try:
+                self.pump()
+            except Exception:  # pragma: no cover - background resilience
+                pass
+            self._stop.wait(self.interval)
+
+    def pump(self) -> None:
+        for req in self.recovery.list_requests():
+            if req.state in RQ_TERMINAL:
+                with self._guard:
+                    self._threads.pop(req.request_id, None)
+                continue
+            # Only the coordinator that understands every member store drives
+            # the request; passive member hosts merely enforce switch rows.
+            if not self.recovery._can_drive(
+                {"members": [m.to_dict() for m in req.members]}
+            ):
+                continue
+            with self._guard:
+                t = self._threads.get(req.request_id)
+                if t is not None and t.is_alive():
+                    continue
+                t = threading.Thread(
+                    target=self._worker,
+                    args=(req.request_id,),
+                    name=f"recovery-{req.request_id[:8]}",
+                    daemon=True,
+                )
+                self._threads[req.request_id] = t
+                t.start()
+
+    def _worker(self, rid: str) -> None:
+        try:
+            self.recovery.run_restore(rid)
+        except Exception:
+            pass
+
+    def advance(self, rid: str) -> None:
+        if not self.run_async:
+            self.recovery.run_restore(rid)
+            return
+        with self._guard:
+            t = self._threads.get(rid)
+            if t is not None and t.is_alive():
+                return
+            t = threading.Thread(
+                target=self._worker,
+                args=(rid,),
+                name=f"recovery-{rid[:8]}",
+                daemon=True,
+            )
+            self._threads[rid] = t
+            t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
 def create_app(
     store_path: str,
     gc_interval: float = 30.0,
     migration_interval: float = 0.5,
     migration_async: bool = True,
+    peer_dirs: Optional[dict[str, str]] = None,
+    recovery_interval: float = 0.5,
+    recovery_async: Optional[bool] = None,
 ) -> FastAPI:
     store = Store(store_path)
     migrations = MigrationManager(store)
     # Rebuild/repair migration housekeeping after an unclean shutdown.
     migrations.recover()
+    # Directories allowed to participate in volume-group recovery points.
+    recovery = RecoveryManager(store, peer_dirs)
+    # Reopen interrupted group restores; durable switch rows keep members
+    # quiesced until the same request id finishes across any web process.
+    recovery.recover()
     scheduler = GcScheduler(store, gc_interval)
     migration_scheduler = MigrationScheduler(
         migrations, migration_interval, run_async=migration_async
+    )
+    recovery_scheduler = RecoveryScheduler(
+        recovery,
+        recovery_interval,
+        run_async=migration_async if recovery_async is None else recovery_async,
     )
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         scheduler.start()
         migration_scheduler.start()
+        recovery_scheduler.start()
         try:
             yield
         finally:
             scheduler.stop()
             migration_scheduler.stop()
+            recovery_scheduler.stop()
 
-    app = FastAPI(title="blockvault", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="blockvault", version="1.2.0", lifespan=lifespan)
     app.state.store = store
     app.state.migrations = migrations
+    app.state.recovery = recovery
     app.state.gc_scheduler = scheduler
     app.state.migration_scheduler = migration_scheduler
+    app.state.recovery_scheduler = recovery_scheduler
 
     @app.exception_handler(StoreError)
     async def _store_error_handler(_: Request, exc: StoreError):
         return JSONResponse(
             status_code=exc.status,
             content={"error": type(exc).__name__, "detail": str(exc)},
+        )
+
+    @app.exception_handler(RecoveryUnavailable)
+    async def _recovery_unavailable_handler(_: Request, exc: RecoveryUnavailable):
+        # 503 + Retry-After: the member is inside a restore switch window.
+        body = {
+            "error": type(exc).__name__,
+            "detail": str(exc),
+            "request_id": getattr(exc, "request_id", None),
+        }
+        return JSONResponse(
+            status_code=exc.status, content=body, headers={"Retry-After": "1"}
         )
 
     @app.exception_handler(MigrationUnavailable)
@@ -391,6 +531,59 @@ def create_app(
     async def continue_migration(rid: str):
         info = migrations.continue_failed(rid)
         migration_scheduler.advance(rid)
+        return info.to_dict()
+
+    # --------------------------------------------------------------- #
+    # Volume-group recovery points
+    # --------------------------------------------------------------- #
+    @app.post("/api/v1/recovery-points", status_code=201)
+    async def create_recovery_point(body: RecoveryPointCreate):
+        members = [m.model_dump() for m in body.members]
+        info = recovery.create_point(members, body.point_id)
+        return info.to_dict()
+
+    @app.get("/api/v1/recovery-points")
+    async def list_recovery_points():
+        return [p.to_dict() for p in recovery.list_points()]
+
+    @app.get("/api/v1/recovery-points/{pid}")
+    async def get_recovery_point(pid: str):
+        return recovery.get_point(pid).to_dict()
+
+    @app.delete("/api/v1/recovery-points/{pid}", status_code=204)
+    async def delete_recovery_point(pid: str):
+        recovery.delete_point(pid)
+        return Response(status_code=204)
+
+    @app.post("/api/v1/recovery-points/{pid}/restores", status_code=202)
+    async def start_restore(pid: str, body: Optional[RecoveryRestoreStart] = None):
+        rid = body.request_id if body is not None else None
+        info = recovery.start_restore(pid, rid)
+        # Member flips run through the scheduler.  A synchronous run may finish
+        # the request (including a durably recorded whole-group failure), but
+        # the POST always answers 202: clients observe the outcome by polling
+        # the request resource.
+        try:
+            recovery_scheduler.advance(info.request_id)
+        except Exception:
+            pass
+        return recovery.get_request(info.request_id).to_dict()
+
+    @app.get("/api/v1/recovery-requests")
+    async def list_recovery_requests():
+        return [r.to_dict() for r in recovery.list_requests()]
+
+    @app.get("/api/v1/recovery-requests/{rid}")
+    async def get_recovery_request(rid: str):
+        return recovery.get_request(rid).to_dict()
+
+    @app.post("/api/v1/recovery-requests/{rid}/continue", status_code=202)
+    async def continue_recovery_request(rid: str):
+        # Idempotent nudge: completed requests return their original result,
+        # failed/flipping requests are re-driven, reusing every verified step.
+        info = recovery.get_request(rid)
+        if not info.done:
+            recovery_scheduler.advance(rid)
         return info.to_dict()
 
     return app

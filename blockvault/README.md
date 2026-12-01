@@ -8,7 +8,10 @@
 O(1) 创建独立可写克隆、按整块 discard 遮蔽父层，以及真正释放磁盘空间的垃圾回收。
 还支持把活跃卷**在线迁移**到同一主机上另一个存储目录：源端在搬运期间持续服务，
 切换后目标端接管原卷 ID/名称/大小/内容，旧地址明确告知新位置（见
-[`docs/MIGRATION.md`](docs/MIGRATION.md)）。
+[`docs/MIGRATION.md`](docs/MIGRATION.md)）。此外支持**卷组恢复点**：把分布在至少两个
+存储目录中的一组活跃卷在同一时刻冻结，升级失败时整组原地复原，成员在恢复期间短暂
+静默、其他卷继续服务，且恢复可跨进程崩溃续跑（见
+[`docs/RECOVERY.md`](docs/RECOVERY.md)）。
 
 ## 为什么能做到这些（核心设计）
 
@@ -48,15 +51,18 @@ blockvault/
 │   ├── __init__.py
 │   ├── store.py            # 存储引擎（CoW、快照、克隆、discard、GC、恢复）
 │   ├── migration.py        # 在线卷迁移（后台拷贝、追赶、切换、取消、续传）
-│   ├── api.py              # FastAPI 应用 + 后台 GC / 迁移调度
+│   ├── recovery.py         # 卷组恢复点（跨目录冻结、整组恢复、切换窗口、崩溃续跑）
+│   ├── api.py              # FastAPI 应用 + 后台 GC / 迁移 / 恢复调度
 │   └── cli.py              # 进程入口
 └── tests/
     ├── conftest.py
     ├── test_engine.py      # 引擎功能：跨块写、快照、克隆、discard、GC
     ├── test_compaction.py  # root DAG 压缩、共享/独立 GC、运行时大卷
     ├── test_api.py         # HTTP 接口（ASGI 进程内客户端）
+    ├── test_recovery.py    # 卷组恢复：跨目录冻结/复原、整组失败、GC 保留、崩溃续跑
     ├── test_migration.py   # 迁移引擎：并发写/清零、取消、冲突、GC 保护、续传
     ├── test_migration_api.py# 迁移 HTTP：真实 uvicorn 双目录、SIGKILL 恢复
+    ├── test_recovery_api.py# 恢复 HTTP：真实 uvicorn 多目录、恢复途中 SIGKILL 续跑
     └── test_multiprocess.py# 多进程共享目录 + SIGKILL 强杀恢复
 ```
 
@@ -132,6 +138,38 @@ curl -s -XPOST localhost:8080/api/v1/migrations/m-001/continue
 目标端用**同一个卷 ID/名称**独立服务读写，不再依赖源目录。详见
 [`docs/MIGRATION.md`](docs/MIGRATION.md)。
 
+### 卷组恢复点（跨目录整组恢复）
+
+启动时配置可参与的其他存储目录（本进程 `--store` 固定以 `store_id="local"` 参与）：
+
+```bash
+python -m blockvault.cli --store /var/lib/bv/a \
+    --peer-dir b=/var/lib/bv/b --peer-dir c=/var/lib/bv/c --port 8080
+```
+
+把日志卷和数据卷（位于不同目录）在升级前冻结成一个恢复点，应用无需停机：
+
+```bash
+# 创建：成员用 (store_id, volume_id) 指定，必须跨至少两个目录
+curl -s -XPOST localhost:8080/api/v1/recovery-points \
+    -H 'content-type: application/json' \
+    -d '{"point_id":"pre-upgrade","members":[
+          {"store_id":"local","volume_id":"<日志卷ID>"},
+          {"store_id":"b","volume_id":"<数据卷ID>"}]}'
+
+# 升级失败后整组恢复（request_id 可自定义，用于幂等重试）
+curl -s -XPOST localhost:8080/api/v1/recovery-points/pre-upgrade/restores \
+    -H 'content-type: application/json' -d '{"request_id":"rollback-1"}'
+
+# 轮询状态：preparing | flipping | completed | failed
+curl -s localhost:8080/api/v1/recovery-requests/rollback-1
+```
+
+恢复原地复原所有成员的字节（含稀疏区与已清零块），卷 ID/名称/容量/快照与其他卷不变；
+成员在切换窗口短暂返回 `503 + Retry-After`，其他卷继续服务。恢复点仅登记 root 锚点，
+不复制载荷、不扫描逻辑地址空间，其块在覆盖/清零/删快照/GC 后仍可用；删除恢复点后
+GC 才释放仅由它保留的块。详见 [`docs/RECOVERY.md`](docs/RECOVERY.md)。
+
 ## 运行测试
 
 ```bash
@@ -143,3 +181,6 @@ PYTHONPATH=src python -m pytest -q
 校验：已确认写不丢、未确认写整体出现或不出现、克隆不会悬挂到缺失块、暂存垃圾在
 重启后继续回收。迁移测试在另一个独立进程里对源卷持续做跨块写与清零，同时完成
 在线迁移，并演示搬运/切换中断（SIGKILL）后的查询、续传、取消与目标端独立接管。
+卷组恢复测试覆盖跨目录冻结与原地复原（含稀疏/清零块）、成员删除或块损坏时的整组
+失败、恢复点块在覆盖/清零/删快照/GC 后的保留与删点后的释放，以及在恢复切换途中对
+web 进程发送 SIGKILL 后由新进程凭同一请求 ID 续跑完成整组恢复。

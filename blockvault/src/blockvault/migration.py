@@ -407,7 +407,18 @@ class MigrationManager:
                 return self._info(existing)
 
             with coord.endpoint_locks():
-                return self._prepare_locked(coord, rid, volume_id, target_path)
+                # A durable restore switch quiesces the volume; starting a
+                # migration into such a volume is refused.  The flock-level
+                # arbitration with an in-progress restore happens at cutover,
+                # where the two operations would otherwise interleave.
+                if self.source.has_recovery_switch(volume_id) is not None:
+                    raise Conflict(
+                        f"volume {volume_id!r} is inside a group restore"
+                        " switch; migration refused"
+                    )
+                return self._prepare_locked(
+                    coord, rid, volume_id, target_path
+                )
 
     def _prepare_locked(
         self, coord: Coordinator, rid: str, volume_id: str, target_path: str
@@ -723,9 +734,20 @@ class MigrationManager:
         on both stores inside coordinated durable state transitions.
         """
         state = self.get_job(request_id)
-        if state["state"] != ST_CUTOVER:
-            self.enter_cutover(request_id)
-        self._complete_cutover(request_id)
+        # The qualification guard is shared with group restore/delete: once a
+        # restore has quiesced the volume, cutover gets a conflict instead of
+        # interleaving with the restore switch.  Taken before the job enters
+        # 'cutover', so a lost race leaves the migration in 'copying' and the
+        # background scheduler simply retries the cutover later.
+        guard = self.source.acquire_recovery_guard(
+            state["volume_id"], blocking=False
+        )
+        try:
+            if state["state"] != ST_CUTOVER:
+                self.enter_cutover(request_id)
+            self._complete_cutover(request_id)
+        finally:
+            self.source.release_recovery_guard(guard)
 
     def enter_cutover(self, request_id: str) -> dict:
         """

@@ -18,13 +18,21 @@
 │   ├── reader-<rid>.lock         # 租约存活探测锁（持有者保持 flock）
 │   └── block-<hash>.lock         # 每块读共享 / GC 排他锁
 ├── gc.lock                       # 全局 GC 单实例锁
-└── migration-coord/              # 仅源端：在线迁移的协调状态（见 MIGRATION.md）
-    ├── source.flock
-    ├── target.flock
-    └── job-<request_id>/
-        ├── job.flock
-        ├── state.json
-        └── cancel.flag           # 协作式取消标记（无锁，块边界轮询）
+├── migration-coord/              # 仅源端：在线迁移的协调状态（见 MIGRATION.md）
+│   ├── source.flock
+│   ├── target.flock
+│   └── job-<request_id>/
+│       ├── job.flock
+│       ├── state.json
+│       └── cancel.flag           # 协作式取消标记（无锁，块边界轮询）
+└── recovery-coord/               # 卷组恢复点协调状态（见 RECOVERY.md），镜像到每个成员目录
+    ├── group.flock               # 组级串行：建点/删点/发起恢复
+    ├── point-<point_id>/
+    │   ├── point.flock           # 单恢复点锁（恢复期间禁止删点）
+    │   └── point.json            # 固定成员、各自冻结 root、目录路径
+    └── request-<request_id>/
+        ├── request.flock         # 单恢复请求串行（跨进程 flock）
+        └── request.json          # preparing/flipping/completed/failed 状态机
 ```
 
 块大小在创建卷时固定（64B ~ 1MiB），卷长必须是块大小的整数倍。全零块不产生
@@ -50,6 +58,12 @@ readers(id, lease_kind, created_at)      -- 'read' | 'write' | 'migration' 租�
 pins(reader_id, hash)                    -- 写暂存期间对块的保护
 migration_pins(request_id, hash, created_at)
   -- 在线迁移暂存块的持久保护；发布前块只由此锚定，GC 不可回收
+recovery_roots(point_id, volume_id, root_id, created_at)
+  -- 卷组恢复点锚点；与活跃快照同级进入 GC 可达闭包，保护冻结 root 的整条父链，
+  -- 因此恢复点引用的块在覆盖/清零/删除普通快照/GC 后仍可用
+recovery_switches(request_id, volume_id, state, created_at, updated_at)
+  -- state='preparing'|'committed'；行存在即让该卷在恢复切换窗口对新请求返回 503，
+  -- 由持久行（非内存态）承载，故进程被 SIGKILL 后多进程也不会放出半新半旧内容
 gc_jobs(id, started_at, finished_at, reaped, detail)
 ```
 
@@ -172,3 +186,13 @@ GC 对 root DAG 的压缩会改写父指针，而一个已经开始的读必须�
 * 源端迁移中的块由迁移读租约的 `pins` 保护；卷切换为 `migrated` 后，其私有历史
   按第 5 节 DAG 压缩正常回收，活跃快照锚点与其块继续保留。
 * 完整的在线迁移协议、状态机与崩溃/取消语义见 [`MIGRATION.md`](MIGRATION.md)。
+
+## 9. 卷组恢复相关的回收不变量
+
+* `recovery_roots` 锚点与活跃快照锚点在可达闭包中同级：其冻结 root 的整条父链与
+  引用块都被保留，覆盖、写零、删除普通快照、DAG 压缩都不会回收恢复点需要的块。
+* 恢复在 `preparing` 阶段物化的暂存 root 不被任何 head 引用，但其块全部由恢复点锚点
+  保护；崩溃遗留的暂存 root 是普通无引用元数据，由后续 GC 回收。
+* 恢复翻转后旧 head 的私有历史按第 5 节规则正常压缩；删除恢复点（移除锚点）后，仅由
+  该点保留的块才成为可达性之外的垃圾并在下次 GC 释放。
+* 完整的卷组恢复协议、状态机、切换窗口与跨进程崩溃语义见 [`RECOVERY.md`](RECOVERY.md)。

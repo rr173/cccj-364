@@ -66,6 +66,11 @@ VOL_STATE_DELETED = "deleted"
 VOL_STATE_MIGRATING = "migrating"
 VOL_STATE_MIGRATED = "migrated"
 
+# Recovery-switch sub-states (recovery_switches.state); the row is the durable
+# admission marker, flock files in locks/ provide cross-process qualification.
+SWITCH_PREPARING = "preparing"   # member quiesced, head flip not yet committed
+SWITCH_COMMITTED = "committed"   # head flip committed; awaiting group finalize
+
 
 # --------------------------------------------------------------------------- #
 # Errors
@@ -261,6 +266,34 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS ix_migration_pins_hash
                     ON migration_pins(hash);
+                -- Volume-group recovery points (see recovery.py): each member
+                -- store keeps the frozen root its volume had when the group
+                -- point was created.  The anchor row makes the whole parent
+                -- subtree reachable for GC, exactly like a snapshot anchor, so
+                -- blocks the point references survive overwrite, zeroing,
+                -- ordinary snapshot deletion and reclamation.
+                CREATE TABLE IF NOT EXISTS recovery_roots (
+                    point_id TEXT NOT NULL,
+                    volume_id TEXT NOT NULL,
+                    root_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (point_id, volume_id)
+                );
+                CREATE INDEX IF NOT EXISTS ix_recovery_roots_volume
+                    ON recovery_roots(volume_id);
+                -- Durable per-member quiesce marker for an in-flight group
+                -- restore.  A row's mere existence makes the volume reject new
+                -- requests with 503 + retry hint, so even a SIGKILLed restore
+                -- process can never leave one member serving old bytes while
+                -- another already serves restored bytes.
+                CREATE TABLE IF NOT EXISTS recovery_switches (
+                    request_id TEXT NOT NULL,
+                    volume_id TEXT NOT NULL,
+                    state TEXT NOT NULL,           -- 'preparing' | 'committed'
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (request_id, volume_id)
+                );
                 """
             )
             row = conn.execute(
@@ -463,11 +496,14 @@ class Store:
         return row
 
     def _guard_migration(self, vid: str, write_op: bool) -> None:
-        """Refuse IO for a volume that is quiescing or has migrated away."""
-        # Lazy import: migration.py imports Store from this module.
+        """Refuse IO for a volume that is quiescing/migrated or restoring."""
+        # Lazy import: migration.py / recovery.py import Store from this module.
         from .migration import MigrationManager
 
         MigrationManager(self).check_volume_access(vid, write_op)
+        from .recovery import RecoveryManager
+
+        RecoveryManager(self).check_volume_access(vid)
 
     def get_volume(self, vid: str, *, check_migration: bool = True) -> VolumeInfo:
         # Migration admission (503/redirect) is enforced on the IO paths via
@@ -577,24 +613,40 @@ class Store:
                 f"volume {vid!r} has an in-flight migration "
                 f"{job['request_id']} (state={job['state']}); cancel it first"
             )
-        conn = self._connect()
+        # Qualify against group restore through the shared per-volume flock.
+        guard = self.acquire_recovery_guard(vid, blocking=False)
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._get_volume_row(conn, vid)
-            # Only the volume itself goes away.  Its snapshots remain usable
-            # (they may still be cloned), and any clones keep their parent
-            # chains reachable through their own roots.
-            conn.execute(
-                "UPDATE volumes SET state='deleted', deleted_at=?, head_root_id=NULL"
-                " WHERE id=?",
-                (time.time(), vid),
-            )
-            conn.execute(
-                "INSERT INTO gc_jobs(started_at) VALUES (?)", (time.time(),)
-            )
-            conn.commit()
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                self._get_volume_row(conn, vid)
+                switch = conn.execute(
+                    "SELECT request_id FROM recovery_switches"
+                    " WHERE volume_id=? LIMIT 1",
+                    (vid,),
+                ).fetchone()
+                if switch is not None:
+                    conn.rollback()
+                    raise Conflict(
+                        f"volume {vid!r} is being restored by recovery request "
+                        f"{switch['request_id']!r}; wait for it to finish"
+                    )
+                # Only the volume itself goes away.  Its snapshots remain usable
+                # (they may still be cloned), and any clones keep their parent
+                # chains reachable through their own roots.
+                conn.execute(
+                    "UPDATE volumes SET state='deleted', deleted_at=?,"
+                    " head_root_id=NULL WHERE id=?",
+                    (time.time(), vid),
+                )
+                conn.execute(
+                    "INSERT INTO gc_jobs(started_at) VALUES (?)", (time.time(),)
+                )
+                conn.commit()
+            finally:
+                conn.close()
         finally:
-            conn.close()
+            self.release_recovery_guard(guard)
         # In-flight reads keep their lease + open fds and finish normally.
 
     def create_snapshot(self, vid: str, snapshot_id: Optional[str] = None) -> SnapshotInfo:
@@ -1076,9 +1128,17 @@ class Store:
                 "SELECT root_id FROM snapshots WHERE state='active'"
             )
         }
+        # Volume-group recovery point anchors behave exactly like snapshot
+        # anchors: their frozen root's whole parent subtree must survive, even
+        # after the volume head moves on, snapshots are deleted or GC runs.
+        recovery_roots = {
+            r["root_id"] for r in conn.execute(
+                "SELECT root_id FROM recovery_roots"
+            )
+        }
         # Every root that is itself a snapshot root (clones' parents) is an
         # explicit anchor: its full parent subtree must be retained.
-        anchors = set(snap_roots)
+        anchors = set(snap_roots) | recovery_roots
         head_roots = [
             r["head_root_id"]
             for r in conn.execute(
@@ -1488,6 +1548,12 @@ class Store:
             roots = conn.execute("SELECT COUNT(*) c FROM roots").fetchone()["c"]
             entries = conn.execute("SELECT COUNT(*) c FROM entries").fetchone()["c"]
             readers = conn.execute("SELECT COUNT(*) c FROM readers").fetchone()["c"]
+            recovery_anchors = conn.execute(
+                "SELECT COUNT(*) c FROM recovery_roots"
+            ).fetchone()["c"]
+            recovery_switches = conn.execute(
+                "SELECT COUNT(*) c FROM recovery_switches"
+            ).fetchone()["c"]
             block_files = len(self._scan_block_files())
             tmp_files = sum(
                 1 for n in os.listdir(self.tmp_dir)
@@ -1505,6 +1571,8 @@ class Store:
                 "roots": roots,
                 "entries": entries,
                 "live_readers": readers,
+                "recovery_anchors": recovery_anchors,
+                "recovery_switches": recovery_switches,
                 "block_files": block_files,
                 "tmp_files": tmp_files,
                 "migration_tmp_files": migration_tmp_files,
@@ -1818,6 +1886,301 @@ class Store:
             # Its private history becomes GC-able; snapshot anchors stay.
             conn.execute(
                 "INSERT INTO gc_jobs(started_at) VALUES (?)", (time.time(),)
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------ #
+    # Volume-group recovery support (driven by blockvault.recovery)
+    # ------------------------------------------------------------------ #
+    def recovery_guard_path(self, volume_id: str) -> str:
+        return self.lock_path(f"recovery-vol-{volume_id}.lock")
+
+    def acquire_recovery_guard(self, volume_id: str, blocking: bool = True) -> int:
+        """
+        Cross-process qualification lock for group operations on one volume.
+
+        Migration cutover/preparation and group restore take the same per-volume
+        flock, so whichever side qualifies first proceeds and the other gets a
+        conflict instead of interleaving with the switch.
+        """
+        fd = os.open(self.recovery_guard_path(volume_id), os.O_RDWR | os.O_CREAT, 0o600)
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        try:
+            fcntl.flock(fd, flags)
+        except OSError as exc:
+            os.close(fd)
+            if not blocking and exc.errno in (errno.EAGAIN, errno.EACCES):
+                raise Conflict(
+                    f"volume {volume_id!r} is currently qualified by another "
+                    "group operation (migration or restore)"
+                )
+            raise
+        return fd
+
+    def release_recovery_guard(self, fd: int) -> None:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+    def add_recovery_anchor(self, point_id: str, volume_id: str) -> str:
+        """
+        Freeze the volume's current committed head under a group point id.
+
+        Runs under the per-volume write lock so the frozen root is always a
+        fully committed state: group-point creation can never land inside a
+        multi-block write transaction.  No payload is copied — the anchor only
+        names an existing root, exactly like an O(1) snapshot.
+        """
+        conn = self._connect()
+        try:
+            with self.volume_lock(volume_id):
+                conn.execute("BEGIN IMMEDIATE")
+                row = self._get_volume_row(conn, volume_id)
+                existing = conn.execute(
+                    "SELECT 1 FROM recovery_roots WHERE point_id=? AND volume_id=?",
+                    (point_id, volume_id),
+                ).fetchone()
+                if existing is not None:
+                    conn.rollback()
+                    raise Conflict(
+                        f"recovery point {point_id!r} already anchors volume "
+                        f"{volume_id!r} on this store"
+                    )
+                root_id = row["head_root_id"] or "__empty__"
+                conn.execute(
+                    "INSERT INTO recovery_roots(point_id, volume_id, root_id,"
+                    " created_at) VALUES (?, ?, ?, ?)",
+                    (point_id, volume_id, root_id, time.time()),
+                )
+                conn.commit()
+                return root_id
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def get_recovery_anchor(self, point_id: str, volume_id: str) -> Optional[str]:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT root_id FROM recovery_roots WHERE point_id=? AND volume_id=?",
+                (point_id, volume_id),
+            ).fetchone()
+            return row["root_id"] if row is not None else None
+        finally:
+            conn.close()
+
+    def list_recovery_anchors(self, point_id: Optional[str] = None) -> list[dict]:
+        conn = self._connect()
+        try:
+            if point_id is None:
+                rows = conn.execute(
+                    "SELECT point_id, volume_id, root_id, created_at"
+                    " FROM recovery_roots ORDER BY created_at"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT point_id, volume_id, root_id, created_at"
+                    " FROM recovery_roots WHERE point_id=? ORDER BY created_at",
+                    (point_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def remove_recovery_anchor(self, point_id: str, volume_id: str) -> bool:
+        """Drop one member anchor.  Its blocks become GC-able once nothing else
+        references them."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "DELETE FROM recovery_roots WHERE point_id=? AND volume_id=?",
+                (point_id, volume_id),
+            )
+            conn.execute(
+                "INSERT INTO gc_jobs(started_at) VALUES (?)", (time.time(),)
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def has_recovery_switch(self, volume_id: str) -> Optional[dict]:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT request_id, state FROM recovery_switches"
+                " WHERE volume_id=? LIMIT 1",
+                (volume_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def insert_recovery_switch(
+        self, request_id: str, volume_id: str, state: str = SWITCH_PREPARING
+    ) -> None:
+        now = time.time()
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO recovery_switches(request_id, volume_id,"
+                " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (request_id, volume_id, state, now, now),
+            )
+        finally:
+            conn.close()
+
+    def mark_recovery_switch_committed(
+        self, request_id: str, volume_id: str
+    ) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE recovery_switches SET state=?, updated_at=?"
+                " WHERE request_id=? AND volume_id=?",
+                (SWITCH_COMMITTED, time.time(), request_id, volume_id),
+            )
+        finally:
+            conn.close()
+
+    def clear_recovery_switch(self, request_id: str, volume_id: str) -> None:
+        conn = self._connect()
+        try:
+            conn.execute(
+                "DELETE FROM recovery_switches WHERE request_id=? AND volume_id=?",
+                (request_id, volume_id),
+            )
+        finally:
+            conn.close()
+
+    def list_recovery_switches(self) -> list[dict]:
+        conn = self._connect()
+        try:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT request_id, volume_id, state, created_at, updated_at"
+                    " FROM recovery_switches ORDER BY created_at"
+                )
+            ]
+        finally:
+            conn.close()
+
+    def materialize_recovery_root(
+        self, volume_id: str, anchor_root_id: str, new_root_id: str
+    ) -> list[str]:
+        """
+        Build a self-contained root holding the *effective* content the anchor
+        root resolves to (explicit zero tombstones included), then verify every
+        referenced payload exists locally and matches its hash.
+
+        Only roots/entries on the anchor's parent chain are touched (the same
+        indexed resolution ordinary reads use); the logical address space is
+        never scanned block by block, and no payload is copied.  Unwritten
+        lbas simply stay undefined and keep reading as implicit zeros.
+        Returns the list of verified data-block hashes.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if anchor_root_id != "__empty__":
+                anchor = conn.execute(
+                    "SELECT 1 FROM roots WHERE id=?", (anchor_root_id,)
+                ).fetchone()
+                if anchor is None:
+                    conn.rollback()
+                    raise NotFound(
+                        f"recovery anchor root {anchor_root_id!r} no longer"
+                        " exists; group restore must fail"
+                    )
+            # Nearest-first chain walk: first definition of an lba wins, which
+            # is exactly read-resolution semantics.
+            effective: dict[int, tuple[str, str]] = {}
+            cur: Optional[str] = anchor_root_id
+            while cur:
+                for r in conn.execute(
+                    "SELECT lba, state, hash FROM entries WHERE root_id=?",
+                    (cur,),
+                ):
+                    if r["lba"] not in effective:
+                        effective[r["lba"]] = (r["state"], r["hash"])
+                if cur == "__empty__":
+                    break
+                prow = conn.execute(
+                    "SELECT parent_id FROM roots WHERE id=?", (cur,)
+                ).fetchone()
+                cur = prow["parent_id"] if prow is not None else None
+
+            hashes = sorted({h for (st, h) in effective.values() if st == "data"})
+            missing: list[str] = []
+            corrupt: list[str] = []
+            for h in hashes:
+                if not os.path.exists(self.block_path(h)):
+                    missing.append(h)
+                elif not self.block_present_and_valid(h):
+                    corrupt.append(h)
+            if missing or corrupt:
+                conn.rollback()
+                raise Conflict(
+                    "recovery point references unusable blocks: "
+                    f"{len(missing)} missing, {len(corrupt)} corrupt"
+                )
+
+            # Idempotent for crash resume: a repeated call replaces any stale
+            # staging root left by a previous attempt, re-verifying every block.
+            conn.execute("DELETE FROM entries WHERE root_id=?", (new_root_id,))
+            conn.execute("DELETE FROM roots WHERE id=?", (new_root_id,))
+            conn.execute(
+                "INSERT INTO roots(id, volume_id, parent_id, created_at)"
+                " VALUES (?, ?, '__empty__', ?)",
+                (new_root_id, volume_id, time.time()),
+            )
+            conn.executemany(
+                "INSERT INTO entries(root_id, lba, state, hash)"
+                " VALUES (?, ?, ?, ?)",
+                [
+                    (new_root_id, lba, st, h)
+                    for lba, (st, h) in sorted(effective.items())
+                ],
+            )
+            conn.commit()
+            return hashes
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def flip_volume_head(self, volume_id: str, new_root_id: str) -> None:
+        """Atomically point an active volume at the materialized restore root.
+
+        Volume id, name, capacity, snapshots and every other volume are
+        untouched; only the head pointer moves, so subsequent reads resolve
+        exactly the recovery point's committed bytes (sparse and zeroed blocks
+        included)."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._get_volume_row(conn, volume_id)
+            conn.execute(
+                "UPDATE volumes SET head_root_id=? WHERE id=?",
+                (new_root_id, volume_id),
             )
             conn.commit()
         except Exception:

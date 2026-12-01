@@ -7,7 +7,7 @@
 错误响应统一为：
 
 ```json
-{ "error": "NotFound|Conflict|BadRequest|MigrationUnavailable", "detail": "..." }
+{ "error": "NotFound|Conflict|BadRequest|MigrationUnavailable|RecoveryUnavailable", "detail": "..." }
 ```
 
 | 含义               | HTTP 状态码 |
@@ -16,6 +16,7 @@
 | 对象不存在或已删除  | 404         |
 | 名称冲突等          | 409         |
 | 卷切换中/已迁出     | 503（带 `Retry-After` 与新位置） |
+| 组恢复切换窗口      | 503（带 `Retry-After` 与 request_id） |
 
 ## 健康与运维
 
@@ -151,6 +152,62 @@ failed`）、`blocks_total/copied/verified`、`bytes_total/copied`、`error`、
   "volume_id": "<原卷ID>", "new_location": "/data/tgt"
 }
 ```
+
+## 卷组恢复点 Recovery Points
+
+把分布在**至少两个**已配置存储目录中的现有活跃卷冻结成一个恢复点，并可之后原地整组
+复原。完整语义与崩溃/并发论证见 [`RECOVERY.md`](RECOVERY.md)。参与目录在服务启动时
+通过 `--peer-dir 'store_id=/abs/path'`（或环境变量 `BLOCKVAULT_PEER_DIRS`）配置，本进程
+的 `--store` 目录固定以 `store_id="local"` 参与。
+
+### `POST /api/v1/recovery-points` （201）
+```json
+{
+  "point_id": "upgrade-1",
+  "members": [
+    {"store_id": "local", "volume_id": "<vid-a>"},
+    {"store_id": "b", "volume_id": "<vid-b>"}
+  ]
+}
+```
+* `point_id` 可省略；成员必须去重、跨至少两个目录、卷均为现有活跃卷，否则 400/404/409。
+* 冻结在每卷写锁内取当前 head root，O(1) 且不复制载荷；应用无需停机或暂停写入。
+* 返回恢复点对象，含固定成员列表与每个成员冻结的 `root_id`。
+
+### `GET /api/v1/recovery-points[?]` / `GET /api/v1/recovery-points/{pid}`
+列出或查询恢复点。响应含 `point_id`、`created_at`、`member_count`、`members`。
+
+### `DELETE /api/v1/recovery-points/{pid}` （204）
+删除恢复点及其在各成员目录的锚点；有进行中恢复引用时返回 409。删除后仅由该点保留的
+块在下次 GC 时释放。
+
+### `POST /api/v1/recovery-points/{pid}/restores` （202）
+```json
+{ "request_id": "可选，自定义幂等 ID" }
+```
+发起绑定该恢复点的整组恢复请求，立即返回请求状态（`done=false`），通过请求接口轮询。
+请求状态机为 `preparing | flipping | completed | failed`。整组先全部静默并核验（成员
+被删/迁走、块缺失或损坏则整组 `failed`，无成员 head 改变），再逐成员原子翻转 head。
+
+### `GET /api/v1/recovery-requests` / `GET /api/v1/recovery-requests/{rid}`
+列出/查询恢复请求，字段含 `state`、`done`、`point_id`、`error`、`finished_at`、`members`。
+已完成请求用同一 `request_id` 重试返回原结果，并保留恢复之后已确认的新写。
+
+### `POST /api/v1/recovery-requests/{rid}/continue` （202）
+显式续跑；完成态返回原结果，非终态由协调服务器重新驱动，复用全部已核验步骤。
+
+### 切换窗口行为（503）
+恢复静默期间，成员卷的块读写/discard/快照返回 503，带 `Retry-After: 1`：
+
+```json
+{
+  "error": "RecoveryUnavailable",
+  "detail": "volume ... is being group-restored (request_id=rr-1); retry shortly",
+  "request_id": "rr-1"
+}
+```
+
+非成员卷继续服务；切换窗口内分别发出的请求可跨越切换，最终到达同一完成态。
 
 ## 并发与一致性提示
 
